@@ -1,2 +1,5 @@
 # deerflow-extension-vicevox
-DeerFlow tools that put the videos, images, PDFs and text a run makes on your own social accounts through ViceVox, as calendar drafts by default.
+
+A DeerFlow extension starter. Implement contributions in `deerflow_extension_vicevox:install`.
+
+Run `python -m pytest tests -q` in a DeerFlow test environment with this checkout on the Python path.
