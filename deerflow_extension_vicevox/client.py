@@ -31,6 +31,8 @@ REQUEST_TIMEOUT_S = 8.0
 DEADLINE_S = 26.0
 # The API's largest page: one request answers for the accounts of most workspaces.
 MAX_PAGE = 200
+# A pagination cursor is opaque: any non-empty text up to this length.
+MAX_CURSOR_CHARS = 512
 _DETAIL_CHARS = 300
 
 # Failures an operator or the agent can act on; any other status reports its code.
@@ -68,12 +70,23 @@ class Membership:
     not_found: tuple[str, ...]  # GET /v1/accounts/{id} answered 404
 
     def problem(self, label: Callable[[str], str] = str) -> str | None:
-        parts = []
-        if self.missing:
-            parts.append(f"Not an account of this ViceVox workspace: {', '.join(map(label, self.missing))}.")
+        """The same sentence for an absent account whatever the workspace size; a 404 adds a second one."""
+        absent = self.missing + self.not_found
+        if not absent:
+            return None
+        text = f"Not an account of this ViceVox workspace: {', '.join(map(label, absent))}."
         if self.not_found:
-            parts.append(f"ViceVox answered HTTP 404 for GET /v1/accounts/{{id}}: {', '.join(map(label, self.not_found))}.")
-        return " ".join(parts) or None
+            text += f" ViceVox answered HTTP 404 to GET /v1/accounts/{{id}} for {', '.join(map(label, self.not_found))}."
+        return text
+
+
+def next_cursor(value: object) -> str | None:
+    """The API's ``next_cursor`` as given: None only when there is no next page."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and len(value) <= MAX_CURSOR_CHARS:
+        return value
+    raise ViceVoxError("ViceVox returned an unexpected response format")
 
 
 def api_key() -> str | None:
@@ -168,13 +181,13 @@ class ViceVox:
         raise ViceVoxError(f"The ViceVox API key reaches {len(grants)} workspaces; set workspace_id in the plugin config")
 
     async def accounts(self, workspace: str, *, limit: int, cursor: str | None = None) -> tuple[list[dict], str | None]:
-        """One page of the workspace's accounts, with canonical ids, and the cursor of the next page."""
+        """One page of the workspace's accounts, with canonical ids, and the cursor of the next page as the API gave it."""
         params = {"limit": limit, **({"cursor": cursor} if cursor else {})}
         page = await self.request("GET", f"/v1/workspaces/{workspace}/accounts", params=params)
         if not isinstance(page, dict) or not isinstance(page.get("accounts"), list):
             raise ViceVoxError("ViceVox returned an unexpected response format")
         accounts = [{**item, "id": uuid_text(item.get("id"))} for item in page["accounts"] if isinstance(item, dict) and uuid_text(item.get("id"))]
-        return accounts, uuid_text(page.get("next_cursor"))
+        return accounts, next_cursor(page.get("next_cursor"))
 
     async def _account(self, account_id: str) -> dict | None:
         """One account by id; None when ViceVox answers 404."""
@@ -199,7 +212,7 @@ class ViceVox:
         listed, more = await self.accounts(workspace, limit=MAX_PAGE)
         by_id = {account["id"]: account for account in listed}
         found = {account_id: by_id[uuid_text(account_id)] for account_id in ids if uuid_text(account_id) in by_id}
-        rest = [account_id for account_id in ids if account_id not in found and uuid_text(account_id) and more]
+        rest = [account_id for account_id in ids if account_id not in found and uuid_text(account_id) and more is not None]
         answers = await asyncio.gather(*(self._account(uuid_text(account_id)) for account_id in rest), return_exceptions=True)
         for answer in answers:
             if isinstance(answer, BaseException):

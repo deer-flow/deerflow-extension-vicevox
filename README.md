@@ -65,9 +65,11 @@ left for later.
 The account check costs one request for a workspace of up to 200 accounts:
 the first page of the listing. Only in a larger workspace, the ids that are
 not on that page are read with `GET /v1/accounts/{id}`, all at the same time.
-An id that is not a UUID is refused without a request, and a 404 from the
-lookup is reported as a 404. Workspace ids are compared as UUIDs, so their
-case does not matter.
+A next page is any `next_cursor` the API gives, whatever its form. An id
+that is not a UUID is refused without a request. An absent account gets the
+same message in a workspace of any size, and a 404 from the lookup adds that
+the lookup answered 404. Workspace ids are compared as UUIDs, so their case
+does not matter.
 
 The host refuses a tool result above 64 KiB. All texts of one proposal
 together take at most 56 KiB as UTF-8 JSON. The reply, the ids, and the

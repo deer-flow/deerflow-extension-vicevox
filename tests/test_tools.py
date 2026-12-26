@@ -4,7 +4,7 @@ import logging
 
 import httpx
 import pytest
-from conftest import ACCOUNTS, KEY, LINKEDIN, NEXT, WS, X, tool_context
+from conftest import ACCOUNTS, KEY, LINKEDIN, WS, X, tool_context
 from deerflow_extension_api import PluginToolResult
 
 from deerflow_extension_vicevox import client, proposals
@@ -41,16 +41,38 @@ def test_accounts_come_in_pages(offline):
     assert offline.calls()[-1].url.params["cursor"] == X
 
 
-def test_accounts_refuse_a_cursor_they_did_not_give(offline):
-    assert run(list_accounts, {"cursor": "page-2"}) == {"error": "cursor must be the next_cursor of an earlier call"}
+def test_a_cursor_that_is_not_a_uuid_is_passed_through(offline):
+    opaque = "eyJvZmZzZXQiOjQwfQ=="
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", lambda request: {"accounts": ACCOUNTS[1:], "next_cursor": None} if "cursor" in request.url.params else {"accounts": ACCOUNTS[:1], "next_cursor": opaque})
+    first = run(list_accounts, {})
+    assert first["next_cursor"] == opaque
+    second = run(list_accounts, {"cursor": opaque})
+    assert [account["id"] for account in second["accounts"]] == [LINKEDIN] and offline.calls()[-1].url.params["cursor"] == opaque
+
+
+@pytest.mark.parametrize("cursor", ["c" * (client.MAX_CURSOR_CHARS + 1), 7])
+def test_accounts_refuse_a_cursor_they_cannot_have_given(offline, cursor):
+    assert run(list_accounts, {"cursor": cursor}) == {"error": "cursor must be the next_cursor of an earlier call"}
     assert offline.requests == []
 
 
+@pytest.mark.parametrize("next_cursor", ["c" * (client.MAX_CURSOR_CHARS + 1), 7, {"page": 2}])
+def test_a_next_cursor_that_is_not_text_is_reported(offline, next_cursor):
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": ACCOUNTS, "next_cursor": next_cursor})
+    assert run(list_accounts, {}) == {"error": "ViceVox returned an unexpected response format"}
+
+
+def test_accounts_stop_at_their_deadline(offline, monkeypatch):
+    monkeypatch.setattr(client, "DEADLINE_S", 0.05)
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": ACCOUNTS, "next_cursor": None}, delay=1)
+    assert run(list_accounts, {}) == {"error": "ViceVox took too long. Try again."}
+
+
 def test_an_accounts_page_always_fits_the_host_cap(offline):
-    # Every label far over its limit, and every character one that JSON escapes as \u0001.
+    # Every label far over its limit, the longest cursor, and every character one that JSON escapes as \u0001.
     long = "\x01" * 2_000
     page = [{"id": f"0199d6a4-6f1e-7c1a-9b1e-{i:012d}", "platform": long, "handle": long, "display_name": long, "status": long} for i in range(ACCOUNTS_PAGE)]
-    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": page, "next_cursor": NEXT})
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": page, "next_cursor": "\x01" * client.MAX_CURSOR_CHARS})
     result = run(list_accounts, {})
     assert len(result["accounts"]) == ACCOUNTS_PAGE and len(result["accounts"][0]["handle"]) == MAX_LABEL_CHARS
     assert encoded_size(result) <= HOST_RESULT_BYTES
@@ -231,6 +253,14 @@ def test_accounts_beyond_the_first_page_are_looked_up(offline):
     assert sorted(request.url.path for request in offline.requests) == [f"/v1/accounts/{X}", f"/v1/accounts/{LINKEDIN}", f"/v1/workspaces/{WS}/accounts"]
 
 
+def test_accounts_beyond_the_first_page_are_looked_up_after_any_cursor(offline):
+    # Only "there is a next page" counts, not the form of the cursor.
+    offline.accounts(MANY + ACCOUNTS, listed=len(MANY))
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": MANY, "next_cursor": "opaque-page-2"})
+    body, proposal = propose({"variants": VARIANTS})
+    assert body["sent"] is False and proposal is not None
+
+
 def test_account_lookups_run_at_the_same_time(offline, monkeypatch):
     # Ten lookups of 0.2 s each fit in a 1 s deadline only when they run in parallel.
     monkeypatch.setattr(client, "DEADLINE_S", 1.0)
@@ -251,7 +281,16 @@ def test_an_account_of_another_workspace_is_refused(offline):
 def test_a_lookup_404_is_named(offline):
     offline.accounts(ACCOUNTS[:1], listed=0)
     body, proposal = propose({"variants": VARIANTS})
-    assert body == {"error": f"ViceVox answered HTTP 404 for GET /v1/accounts/{{id}}: {LINKEDIN}. List the accounts first."} and proposal is None
+    expected = f"Not an account of this ViceVox workspace: {LINKEDIN}. ViceVox answered HTTP 404 to GET /v1/accounts/{{id}} for {LINKEDIN}. List the accounts first."
+    assert body == {"error": expected} and proposal is None
+
+
+@pytest.mark.parametrize("listed", [None, 0])
+def test_an_absent_account_reads_the_same_in_any_workspace_size(offline, listed):
+    # None: the listing covers the workspace. 0: the account is looked up and answers 404.
+    offline.accounts(ACCOUNTS[:1], listed=listed)
+    body, proposal = propose({"variants": VARIANTS})
+    assert body["error"].startswith(f"Not an account of this ViceVox workspace: {LINKEDIN}.") and proposal is None
 
 
 def test_an_id_that_is_not_a_uuid_is_refused_without_a_lookup(offline):
@@ -306,6 +345,12 @@ def test_post_status_per_account(offline):
     assert result["status"] == "published"
     assert result["accounts"][0]["post_url"] == "https://x.com/brand/status/1"
     assert result["accounts"][1]["error"] == "PDF too large for LinkedIn"
+
+
+def test_post_status_stops_at_its_deadline(offline, monkeypatch):
+    monkeypatch.setattr(client, "DEADLINE_S", 0.05)
+    offline.route("GET", f"/v1/workspaces/{WS}/content/{CONTENT}", {"id": CONTENT, "status": "draft"}, delay=1)
+    assert run(post_status, {"content_id": CONTENT}) == {"error": "ViceVox took too long. Try again."}
 
 
 def test_post_status_needs_a_content_id(offline):

@@ -34,7 +34,7 @@ STATUS_DESCRIPTION = "Read the result of a post the user sent to ViceVox: its st
 
 ACCOUNTS_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"cursor": {"type": "string", "maxLength": 64, "description": "next_cursor of the previous call, for the next accounts."}},
+    "properties": {"cursor": {"type": "string", "maxLength": client.MAX_CURSOR_CHARS, "description": "next_cursor of the previous call, for the next accounts."}},
     "additionalProperties": False,
 }
 PROPOSE_SCHEMA: dict[str, Any] = {
@@ -89,7 +89,7 @@ def _account_view(account: dict) -> dict[str, Any]:
 
 async def list_accounts(payload, context) -> dict[str, Any]:
     cursor = payload.get("cursor") or None
-    if cursor is not None and not client.uuid_text(cursor):
+    if cursor is not None and not (isinstance(cursor, str) and len(cursor) <= client.MAX_CURSOR_CHARS):
         return _error("cursor must be the next_cursor of an earlier call")
     key = client.api_key()
     if not key:
@@ -97,7 +97,7 @@ async def list_accounts(payload, context) -> dict[str, Any]:
     try:
         async with asyncio.timeout(client.DEADLINE_S), client.session(key) as vicevox:
             workspace = await vicevox.workspace(context.settings.get("workspace_id"))
-            accounts, more = await vicevox.accounts(workspace, limit=ACCOUNTS_PAGE, cursor=client.uuid_text(cursor))
+            accounts, more = await vicevox.accounts(workspace, limit=ACCOUNTS_PAGE, cursor=cursor)
     except client.ViceVoxError as exc:
         return _error(str(exc))
     except TimeoutError:
@@ -138,6 +138,7 @@ async def propose_post(payload, context) -> PluginToolResult:
         variant["handle"] = label(account.get("handle"))
     proposal["id"] = str(uuid.uuid4())
     proposal["workspace_id"] = workspace
+    # Ids, not "platform @handle": ten cut labels in the warning would no longer fit next to 56 KiB of texts.
     inactive = [variant["account_id"] for variant in proposal["variants"] if accounts[variant["account_id"]].get("status") != "active"]
     body = {
         "proposal_id": proposal["id"],
