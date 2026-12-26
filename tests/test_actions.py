@@ -2,7 +2,7 @@ import asyncio
 import uuid
 
 import pytest
-from conftest import KEY, LINKEDIN, PNG, WS, FakeRuns, X, action_context, tool_context
+from conftest import ACCOUNTS, KEY, LINKEDIN, PNG, WS, FakeRuns, X, action_context, tool_context
 from deerflow_extension_api import AgentRunError
 
 from deerflow_extension_vicevox.actions import list_proposals, send_proposal
@@ -54,7 +54,7 @@ def test_proposals_newest_first_and_rechecked(offline):
     result = asyncio.run(list_proposals({"thread_id": "thread-1"}, action_context(runs)))
     assert [proposal["id"] for proposal in result["proposals"]] == [second["artifact"]["vicevox_proposal"]["id"], first["artifact"]["vicevox_proposal"]["id"]]
     newest = result["proposals"][0]
-    assert newest["files"] == [CHART] and newest["schedule_allowed"] is True
+    assert newest["files"] == [CHART] and newest["schedule_allowed"] is True and newest["workspace_id"] == WS
     assert [(variant["platform"], variant["handle"]) for variant in newest["variants"]] == [("x", "brand"), ("linkedin", "brand-co")]
 
 
@@ -105,6 +105,31 @@ def test_a_retry_sends_the_same_key_and_a_new_proposal_a_new_one(upload):
     assert keys[0] == keys[1] != keys[2]
 
 
+def test_two_proposals_with_the_same_content_get_two_keys(upload):
+    first = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
+    second = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
+    runs = FakeRuns(messages=[first, second], files={CHART: PNG})
+    send(runs, first["artifact"]["vicevox_proposal"]["id"])
+    send(runs, second["artifact"]["vicevox_proposal"]["id"])
+    keys = [request.headers["Idempotency-Key"] for request in upload.calls("POST") if request.url.path.endswith("/content")]
+    assert len(keys) == 2 and keys[0] != keys[1]
+
+
+def test_another_workspace_sends_nothing(upload):
+    message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
+    result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"], workspace_id="0199d6a4-6f1e-7c1a-9b1e-000000000003")
+    assert result == {"error": "This proposal was made for another ViceVox workspace. Ask the agent to propose it again."}
+    assert upload.requests == []
+
+
+def test_an_account_removed_since_the_proposal_sends_nothing(upload):
+    message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
+    upload.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": ACCOUNTS[:1], "next_cursor": None})
+    result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
+    assert result == {"error": "No longer in the ViceVox workspace: linkedin @brand-co. Ask the agent to propose it again."}
+    assert [request.method for request in upload.requests] == ["GET"]
+
+
 def test_already_present_media_is_not_uploaded_again(upload):
     upload.route("POST", f"/v1/workspaces/{WS}/media", {"outcome": "already_present", "asset": {"id": ASSET, "status": "ready"}})
     message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
@@ -121,6 +146,39 @@ def test_processing_media_is_awaited(upload, monkeypatch):
     upload.route("GET", f"/v1/workspaces/{WS}/media/{ASSET}", {"id": ASSET, "status": "ready"})
     message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
     assert send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])["content_id"] == CONTENT
+
+
+def test_media_still_processing_is_an_error(upload, monkeypatch):
+    from deerflow_extension_vicevox import actions
+
+    monkeypatch.setattr(actions, "READY_POLL_S", 0)
+    upload.route("POST", f"/v1/workspaces/{WS}/media/{ASSET}/finalize", {"id": ASSET, "status": "processing"})
+    upload.route("GET", f"/v1/workspaces/{WS}/media/{ASSET}", {"id": ASSET, "status": "processing"})
+    message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
+    result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
+    assert result == {"error": "ViceVox is still processing chart.png. Send it again in a moment."}
+    assert len(upload.calls("GET")) == 1 + actions.READY_POLLS
+    assert upload.json_of("POST", f"/v1/workspaces/{WS}/content") == []
+
+
+@pytest.mark.parametrize(
+    ("finalize", "poll"),
+    [
+        ({"asset": {"id": ASSET, "status": "ready"}}, None),
+        ({"id": ASSET, "status": "processing"}, {"asset": {"id": ASSET, "status": "ready"}}),
+        ({"id": ASSET, "status": "processing"}, ["ready"]),
+    ],
+)
+def test_malformed_media_responses_are_reported(upload, monkeypatch, finalize, poll):
+    from deerflow_extension_vicevox import actions
+
+    monkeypatch.setattr(actions, "READY_POLL_S", 0)
+    upload.route("POST", f"/v1/workspaces/{WS}/media/{ASSET}/finalize", finalize)
+    upload.route("GET", f"/v1/workspaces/{WS}/media/{ASSET}", poll)
+    message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
+    result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
+    assert result == {"error": "ViceVox returned an unexpected response format"}
+    assert upload.json_of("POST", f"/v1/workspaces/{WS}/content") == []
 
 
 @pytest.mark.parametrize(
@@ -146,6 +204,16 @@ def test_schedule_turned_off_after_the_proposal_is_refused(upload):
     message = proposal_message(upload, {"variants": VARIANTS, "scheduled_at": "2099-01-05T09:00:00Z"}, allow_schedule=True)
     result = send(FakeRuns(messages=[message]), message["artifact"]["vicevox_proposal"]["id"])
     assert result == {"error": "Scheduling is off in this deployment. Ask for a draft instead."}
+    assert upload.requests == []
+
+
+def test_a_schedule_that_passed_is_listed_and_refused(upload):
+    message = proposal_message(upload, {"variants": VARIANTS, "scheduled_at": "2099-01-05T09:00:00Z"}, allow_schedule=True)
+    message["artifact"]["vicevox_proposal"]["scheduled_at"] = "2020-01-05T09:00:00Z"
+    runs = FakeRuns(messages=[message])
+    (listed,) = asyncio.run(list_proposals({"thread_id": "thread-1"}, action_context(runs, allow_schedule=True)))["proposals"]
+    assert listed["scheduled_at"] == "2020-01-05T09:00:00Z" and listed["schedule_allowed"] is True
+    assert send(runs, listed["id"], allow_schedule=True) == {"error": "scheduled_at must be in the future"}
     assert upload.requests == []
 
 

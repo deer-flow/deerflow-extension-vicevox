@@ -8,7 +8,7 @@ from conftest import KEY, LINKEDIN, WS, X, tool_context
 from deerflow_extension_api import PluginToolResult
 
 from deerflow_extension_vicevox import client
-from deerflow_extension_vicevox.proposals import ARTIFACT_KEY
+from deerflow_extension_vicevox.proposals import ARTIFACT_KEY, HOST_RESULT_BYTES, encoded_size
 from deerflow_extension_vicevox.tools import list_accounts, post_status, propose_post
 
 CONTENT = "0199d6a4-6f1e-7c1a-9b1e-0000000000c1"
@@ -125,6 +125,7 @@ def test_propose_post_warns_about_inactive_accounts(offline):
         ({"variants": VARIANTS, "scheduled_at": "2099-01-01T09:00:00Z"}, "Scheduling is off in this deployment; leave scheduled_at empty and the post becomes a draft"),
         ({"variants": VARIANTS, "timezone": "Mars/Base"}, "timezone must be an IANA name such as Europe/Berlin"),
         ({"variants": [{"account_id": X, "body": "x" * 10_001}]}, "body is longer than 10,000 characters"),
+        ({"variants": VARIANTS, "files": ["/mnt/user-data/outputs/" + "a" * 600 + ".png"]}, "Each file must be a path under /mnt/user-data/outputs/"),
     ],
 )
 def test_propose_post_refusals(offline, payload, error):
@@ -139,11 +140,48 @@ def test_propose_post_refusals(offline, payload, error):
         ("2000-01-05T09:00:00Z", "scheduled_at must be in the future"),
         ("2099-01-05T09:00:00", "scheduled_at needs a UTC offset, for example 2026-01-05T09:00:00+01:00"),
         ("tomorrow", "scheduled_at must be an ISO 8601 time with a UTC offset"),
+        ("9999-12-31T23:59:59-05:00", "scheduled_at is too far in the future"),
     ],
 )
 def test_schedule_when_allowed(offline, scheduled_at, expected):
     body, proposal = propose({"variants": VARIANTS, "scheduled_at": scheduled_at}, tool_context(allow_schedule=True))
     assert (proposal["scheduled_at"] if proposal else body["error"]) == expected
+
+
+MANY = [{"id": f"0199d6a4-6f1e-7c1a-9b1e-0000000001{i:02d}", "platform": "x", "handle": f"brand{i}", "status": "active"} for i in range(10)]
+
+
+def host_envelope(result: PluginToolResult) -> dict:
+    return {"content": result.content, "artifact": result.artifact}
+
+
+@pytest.mark.parametrize(
+    "variants",
+    [
+        [{"account_id": account["id"], "body": "x" * 10_000} for account in MANY[:7]],
+        [{"account_id": account["id"], "body": "x" * 10_000, "first_comment": "y" * 2_000} for account in MANY[:6]],
+        [{"account_id": account["id"], "body": "文" * 10_000} for account in MANY[:3]],
+    ],
+)
+def test_proposals_over_the_host_result_cap_are_refused(offline, variants):
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": MANY})
+    body, proposal = propose({"variants": variants})
+    assert body["error"].startswith("The post texts are too long together: ") and proposal is None
+
+
+def test_the_largest_proposal_fits_the_host_result_cap(offline):
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": [{**account, "handle": "h" * 100, "status": "signed_out"} for account in MANY]})
+    variants = [{"account_id": account["id"], "body": "x" * 5_440} for account in MANY]
+    result = run(propose_post, {"variants": variants, "title": "t" * 200, "files": [f"/mnt/user-data/outputs/{'f' * 400}{i}.png" for i in range(4)]})
+    assert result.artifact is not None
+    assert encoded_size(host_envelope(result)) <= HOST_RESULT_BYTES
+
+
+def test_a_result_the_host_would_refuse_becomes_an_error(offline):
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": [{**account, "handle": "h" * 2_000, "status": "signed_out"} for account in MANY]})
+    result = run(propose_post, {"variants": [{"account_id": account["id"], "body": "x" * 4_000} for account in MANY]})
+    assert json.loads(result.content) == {"error": "The proposal is too large for a DeerFlow tool result. Shorten the post texts or propose fewer variants."}
+    assert result.artifact is None
 
 
 def test_propose_needs_a_thread(offline):
