@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 SEND_DEADLINE_S = 26.0
 READY_POLLS = 6
 READY_POLL_S = 0.5
+BUSY = ("uploading", "processing")
 _THREAD_ID_CHARS = 128
 
 
@@ -55,6 +56,12 @@ async def list_proposals(payload, context) -> dict[str, Any]:
     return {"proposals": proposals[:10]}
 
 
+def _asset(response: object) -> dict[str, Any]:
+    if not isinstance(response, dict) or not isinstance(response.get("id"), str):
+        raise client.ViceVoxError("ViceVox returned an unexpected response format")
+    return response
+
+
 async def _upload(vicevox: client.ViceVox, workspace: str, path: str, data: bytes) -> str:
     name = posixpath.basename(path)[:240]
     intent = await vicevox.request(
@@ -62,9 +69,7 @@ async def _upload(vicevox: client.ViceVox, workspace: str, path: str, data: byte
         f"/v1/workspaces/{workspace}/media",
         json={"filename": name, "mime_type": mime_type(path), "bytes": len(data), "checksum_sha256": hashlib.sha256(data).hexdigest()},
     )
-    asset = intent.get("asset") if isinstance(intent, dict) else None
-    if not isinstance(asset, dict) or not isinstance(asset.get("id"), str):
-        raise client.ViceVoxError("ViceVox returned an unexpected response format")
+    asset = _asset(intent.get("asset") if isinstance(intent, dict) else None)
     if intent.get("outcome") == "upload_required":
         upload_url = intent.get("upload_url")
         if not isinstance(upload_url, str) or not upload_url.startswith("https://"):
@@ -74,19 +79,26 @@ async def _upload(vicevox: client.ViceVox, workspace: str, path: str, data: byte
         finalize = intent.get("finalize_url")
         if not isinstance(finalize, str) or not finalize.startswith("/v1/"):
             finalize = f"/v1/workspaces/{workspace}/media/{asset['id']}/finalize"
-        asset = await vicevox.request("POST", finalize)
+        asset = _asset(await vicevox.request("POST", finalize))
     for _ in range(READY_POLLS):
-        status = asset.get("status") if isinstance(asset, dict) else None
-        if status not in ("uploading", "processing"):
+        if asset.get("status") not in BUSY:
             break
         await asyncio.sleep(READY_POLL_S)
-        asset = await vicevox.request("GET", f"/v1/workspaces/{workspace}/media/{asset['id']}")
-    status = asset.get("status") if isinstance(asset, dict) else None
+        asset = _asset(await vicevox.request("GET", f"/v1/workspaces/{workspace}/media/{asset['id']}"))
+    status = asset.get("status")
+    if status in BUSY:
+        raise client.ViceVoxError(f"ViceVox is still processing {name}. Send it again in a moment.")
     if status == "failed":
         raise client.ViceVoxError(f"ViceVox could not process {name}")
     if status == "archived":
         raise client.ViceVoxError(f"{name} matches an archived file in the ViceVox media library; restore it there and send again")
     return asset["id"]
+
+
+def _account_name(variant: dict[str, Any]) -> str:
+    if variant.get("platform") and variant.get("handle"):
+        return f"{variant['platform']} @{variant['handle']}"
+    return variant["account_id"]
 
 
 async def _send(context, thread_id: str, proposal: dict[str, Any], key: str) -> dict[str, Any]:
@@ -103,6 +115,13 @@ async def _send(context, thread_id: str, proposal: dict[str, Any], key: str) -> 
         files.append((path, data))
     async with client.session(key) as vicevox:
         workspace = await vicevox.workspace(context.settings.get("workspace_id"))
+        # The settings or the workspace may have changed since the proposal was made.
+        if proposal["workspace_id"] != workspace:
+            raise ProposalError("This proposal was made for another ViceVox workspace. Ask the agent to propose it again.")
+        accounts = {account["id"] for account in await vicevox.accounts(workspace)}
+        gone = [_account_name(variant) for variant in proposal["variants"] if variant["account_id"] not in accounts]
+        if gone:
+            raise ProposalError(f"No longer in the ViceVox workspace: {', '.join(gone)}. Ask the agent to propose it again.")
         idempotency_key = request_key(context.principal.user_id, thread_id, workspace, proposal, [hashlib.sha256(data).hexdigest() for _, data in files])
         media = [await _upload(vicevox, workspace, path, data) for path, data in files]
         body: dict[str, Any] = {

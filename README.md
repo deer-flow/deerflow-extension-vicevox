@@ -36,10 +36,12 @@ The outer `enabled` loads the package; `config.enabled` turns on the tools and
 the menu entry. Both are off by default. The settings hold no secret, and the
 key is never read from `config.yaml`, the plugin settings or a message.
 
-The tools are plugin tools in the `social` group. The lead agent gets them; a
-custom agent with `tool_groups` needs `social` in that list. They are not
-`tools:` entries with `use:`, because only plugin tools receive the
-conversation and user context that the proposal flow needs.
+The tools are plugin tools in the `social` group. An agent without
+`tool_groups`, such as the default lead agent, gets them. An agent with a
+`tool_groups` list gets them only when `social` is in it. This also applies
+when the `update_agent` tool sets that list: without `social`, the three tools
+are gone. They are not `tools:` entries with `use:`, because only plugin tools
+receive the conversation and user context that the proposal flow needs.
 
 ## What the agent can do
 
@@ -58,25 +60,33 @@ JPEG, PNG, WebP or GIF images and PDFs, at most 4 per post and 2 MiB each (the
 host's `read_artifact` limit). Video needs larger reads from the host and is
 left for later.
 
+All texts of one proposal together take at most 56 KiB as UTF-8 JSON, because
+the host refuses a tool result above 64 KiB. A longer proposal gets an error
+that tells the model to shorten it.
+
 ## Sending
 
 The **Review ViceVox posts** entry calls the `proposals` action, which reads
-the conversation's proposals back with `agent_runs.get_state` and checks each
-one again. **Create draft** calls `send`, the only code that writes to
-ViceVox:
+the conversation's proposals back with `agent_runs.get_state` and checks the
+fields of each one again. **Create draft** calls `send`, the only code that
+writes to ViceVox:
 
 - It runs only when the host stamps `interaction == "session"`, so a model
   tool, a PAT or an internal caller cannot send.
 - It reads each file with `agent_runs.read_artifact(thread_id, path)`: the
   host checks the owner, allows output files of that thread only and refuses
   symlinks. The bytes must match the file type.
+- It checks that the configured workspace is still the proposal's workspace
+  and that each account is still in it.
 - Each file goes to the ViceVox media library (`POST /media`, a `PUT` to the
   signed upload URL without the API key, then `finalize`). A file the library
-  already has is not uploaded again.
+  already has is not uploaded again. A file that ViceVox still processes after
+  3 seconds stops the send with an error.
 - The post is created with `POST /content`. Without `scheduled_at` it is a
-  draft. The `Idempotency-Key` is a UUIDv5 of the user id, the thread id and a
-  SHA-256 of the normalized request, so sending the same proposal again
-  returns the first answer and does not post twice.
+  draft. The `Idempotency-Key` is a UUIDv5 of the user id, the thread id, the
+  proposal id and a SHA-256 of the normalized request with the file contents.
+  Sending the same proposal again returns the first answer and does not post
+  twice. Two proposals with the same text make two drafts.
 
 Errors name the HTTP status and what to do: 401 (key), 402 (plan), 403
 (permission), 404, 409 (conflict) and 429 (with `Retry-After`). Keys, post

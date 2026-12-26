@@ -22,7 +22,12 @@ MAX_VARIANTS = 10
 MAX_BODY_CHARS = 10_000
 MAX_COMMENT_CHARS = 2_000
 MAX_TITLE_CHARS = 200
+MAX_PATH_CHARS = 512
 MAX_FILES = 4
+# The host refuses a tool result above 64 KiB (content and artifact as UTF-8
+# JSON). The proposal gets 56 KiB; ids, accounts and the reply take the rest.
+HOST_RESULT_BYTES = 64 * 1024
+MAX_PROPOSAL_BYTES = 56 * 1024
 MAX_FILE_BYTES = 2 * 1024 * 1024  # the host's read_artifact cap
 FILE_TYPES = {
     ".jpg": "image/jpeg",
@@ -42,7 +47,7 @@ class ProposalError(ValueError):
 
 def output_path(value: object) -> str:
     """A canonical path strictly inside the thread's outputs directory."""
-    if not isinstance(value, str) or not value.strip() or "\\" in value or "\x00" in value:
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_PATH_CHARS or "\\" in value or "\x00" in value:
         raise ProposalError("Each file must be a path under /mnt/user-data/outputs/")
     path = posixpath.normpath("/" + value.strip().lstrip("/"))
     if not path.startswith(OUTPUTS) or path == OUTPUTS.rstrip("/"):
@@ -50,6 +55,11 @@ def output_path(value: object) -> str:
     if posixpath.splitext(path)[1].lower() not in FILE_TYPES:
         raise ProposalError("Files must be JPEG, PNG, WebP or GIF images, or PDFs")
     return path
+
+
+def encoded_size(value: object) -> int:
+    """Bytes of ``value`` as UTF-8 JSON, measured the way the host measures a tool result."""
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode())
 
 
 def mime_type(path: str) -> str:
@@ -85,7 +95,10 @@ def _schedule(value: object, allow_schedule: bool, now: datetime) -> str | None:
         raise ProposalError("scheduled_at needs a UTC offset, for example 2026-01-05T09:00:00+01:00")
     if when <= now + timedelta(minutes=1):
         raise ProposalError("scheduled_at must be in the future")
-    return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OverflowError:
+        raise ProposalError("scheduled_at is too far in the future") from None
 
 
 def _timezone(value: object) -> str:
@@ -146,13 +159,17 @@ def normalize(payload: Mapping[str, Any], *, allow_schedule: bool, now: datetime
     title = _text(payload.get("title"), MAX_TITLE_CHARS, "title", required=False)
     if not title or not title.strip():
         title = " ".join(clean[0]["body"].split())[:80]
-    return {
+    proposal = {
         "title": title.strip(),
         "timezone": _timezone(payload.get("timezone")),
         "scheduled_at": _schedule(payload.get("scheduled_at"), allow_schedule, now),
         "files": paths,
         "variants": clean,
     }
+    size = encoded_size(proposal)
+    if size > MAX_PROPOSAL_BYTES:
+        raise ProposalError(f"The post texts are too long together: {size:,} bytes as UTF-8 JSON, at most {MAX_PROPOSAL_BYTES:,}. Shorten them or propose fewer variants.")
+    return proposal
 
 
 def from_state(state: object, *, allow_schedule: bool) -> list[dict[str, Any]]:
@@ -178,18 +195,21 @@ def from_state(state: object, *, allow_schedule: bool) -> list[dict[str, Any]]:
             variant["platform"] = account.get("platform") if isinstance(account.get("platform"), str) else None
             variant["handle"] = account.get("handle") if isinstance(account.get("handle"), str) else None
         checked["id"] = proposal["id"]
+        checked["workspace_id"] = proposal.get("workspace_id") if isinstance(proposal.get("workspace_id"), str) else None
         checked["schedule_allowed"] = allow_schedule or checked["scheduled_at"] is None
         found.append(checked)
     return list(reversed(found))
 
 
 def request_key(user_id: str, thread_id: str, workspace: str, proposal: Mapping[str, Any], digests: list[str]) -> str:
-    """UUIDv5 of the user, the thread and a SHA-256 of the normalized request.
+    """UUIDv5 of the user, the thread, the proposal and a SHA-256 of the normalized request.
 
-    A retry of the same post sends the same key, and ViceVox answers it with the
-    first response; a changed proposal gets a new key.
+    A retry of the same proposal sends the same key, and ViceVox answers it with
+    the first response. Another proposal, also one with the same content, or a
+    changed file gets a new key.
     """
     request = {
+        "proposal": proposal["id"],
         "workspace": workspace,
         "title": proposal["title"],
         "timezone": proposal["timezone"],

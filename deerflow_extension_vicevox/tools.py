@@ -13,7 +13,7 @@ from typing import Any
 from deerflow_extension_api import ModelTool, PluginToolResult
 
 from . import client
-from .proposals import ARTIFACT_KEY, MAX_BODY_CHARS, MAX_COMMENT_CHARS, MAX_FILES, MAX_TITLE_CHARS, MAX_VARIANTS, ProposalError, normalize
+from .proposals import ARTIFACT_KEY, HOST_RESULT_BYTES, MAX_BODY_CHARS, MAX_COMMENT_CHARS, MAX_FILES, MAX_PROPOSAL_BYTES, MAX_TITLE_CHARS, MAX_VARIANTS, ProposalError, encoded_size, normalize
 
 ACCOUNTS_DESCRIPTION = "List the social accounts connected to the user's ViceVox workspace: id, platform, handle, name and status. Use the ids in a ViceVox post proposal. Only accounts with status 'active' can post."
 PROPOSE_DESCRIPTION = (
@@ -33,7 +33,7 @@ PROPOSE_SCHEMA: dict[str, Any] = {
             "type": "array",
             "minItems": 1,
             "maxItems": MAX_VARIANTS,
-            "description": "One variant per account.",
+            "description": f"One variant per account. All texts of the proposal together: at most {MAX_PROPOSAL_BYTES // 1024} KiB as UTF-8 JSON.",
             "items": {
                 "type": "object",
                 "properties": {
@@ -124,7 +124,11 @@ async def propose_post(payload, context) -> PluginToolResult:
     }
     if inactive:
         body["warning"] = f"These accounts are not active and cannot post until they are reconnected in ViceVox: {', '.join(inactive)}"
-    return _result(body, proposal)
+    result = _result(body, proposal)
+    # The same measure as the host, so the model gets a message it can act on.
+    if encoded_size({"content": result.content, "artifact": result.artifact}) > HOST_RESULT_BYTES:
+        return _result(_error("The proposal is too large for a DeerFlow tool result. Shorten the post texts or propose fewer variants."))
+    return result
 
 
 async def post_status(payload, context) -> dict[str, Any]:
