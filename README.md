@@ -45,13 +45,14 @@ receive the conversation and user context that the proposal flow needs.
 
 ## What the agent can do
 
-- **accounts** lists the workspace's connected accounts (at most 300): id,
-  platform, handle, name and status.
+- **accounts** lists the workspace's connected accounts, 40 per call, with a
+  `next_cursor` for the next 40: id, platform, handle, name and status. Each
+  of these texts is cut to 48 characters, so a page always fits the host's
+  64 KiB.
 - **propose_post** takes `variants` (`account_id`, `body`, optional
   `first_comment`), optional `files`, `title`, `timezone` and, only when
-  `allow_schedule` is on, `scheduled_at`. It checks each account against the
-  workspace with `GET /v1/accounts/{id}`, so the size of the workspace does not
-  matter, and returns a proposal id. It sends nothing. The proposal is the
+  `allow_schedule` is on, `scheduled_at`. It checks the accounts against the
+  workspace and returns a proposal id. It sends nothing. The proposal is the
   tool result's artifact in the thread state.
 - **post_status** reads a sent post back: its status and, per account, the
   post URL or the error.
@@ -61,11 +62,21 @@ JPEG, PNG, WebP or GIF images and PDFs, at most 4 per post and 2 MiB each (the
 host's `read_artifact` limit). Video needs larger reads from the host and is
 left for later.
 
+The account check costs one request for a workspace of up to 200 accounts:
+the first page of the listing. Only in a larger workspace, the ids that are
+not on that page are read with `GET /v1/accounts/{id}`, all at the same time.
+An id that is not a UUID is refused without a request, and a 404 from the
+lookup is reported as a 404. Workspace ids are compared as UUIDs, so their
+case does not matter.
+
 The host refuses a tool result above 64 KiB. All texts of one proposal
-together take at most 56 KiB as UTF-8 JSON. The rest is for the reply, the
-ids and the platform and handle of each account, and the whole result is
-measured again before it goes to the host. Past either limit the model gets an
-error that says what to cut.
+together take at most 56 KiB as UTF-8 JSON. The reply, the ids, and the
+platform and handle of each account (cut to 48 characters) always fit in the
+8 KiB that is left; a test checks the worst case. Past 56 KiB the model gets an
+error that says how large the texts are.
+
+Each tool and the send stop after 26 seconds with a message, before the
+host's 30.
 
 ## Sending
 
@@ -80,7 +91,7 @@ writes to ViceVox:
   host checks the owner, allows output files of that thread only and refuses
   symlinks. The bytes must match the file type.
 - It checks that the configured workspace is still the proposal's workspace
-  and that each account is still in it, again with `GET /v1/accounts/{id}`.
+  and that each account is still in it, the same way as `propose_post`.
 - Each file goes to the ViceVox media library (`POST /media`, a `PUT` to the
   signed upload URL without the API key, then `finalize`). A file the library
   already has is not uploaded again. A file that ViceVox still processes after
@@ -89,7 +100,8 @@ writes to ViceVox:
   draft. The `Idempotency-Key` is a UUIDv5 of the user id, the thread id, the
   proposal id and a SHA-256 of the normalized request with the file contents.
   Sending the same proposal again returns the first answer and does not post
-  twice. Two proposals with the same text make two drafts.
+  twice. Two proposals with the same text make two drafts. A send that
+  stops at the deadline says whether `POST /content` had started.
 
 Errors name the HTTP status and what to do: 401 (key), 402 (plan), 403
 (permission), 404, 409 (conflict) and 429 (with `Retry-After`). Keys, post

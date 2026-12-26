@@ -5,6 +5,7 @@ import pytest
 from conftest import ACCOUNTS, KEY, LINKEDIN, PNG, WS, FakeRuns, X, action_context, tool_context
 from deerflow_extension_api import AgentRunError
 
+from deerflow_extension_vicevox import client
 from deerflow_extension_vicevox.actions import list_proposals, send_proposal
 from deerflow_extension_vicevox.tools import propose_post
 
@@ -126,8 +127,33 @@ def test_an_account_removed_since_the_proposal_sends_nothing(upload):
     message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
     upload.accounts(ACCOUNTS[:1])
     result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
-    assert result == {"error": "No longer in the ViceVox workspace: linkedin @brand-co. Ask the agent to propose it again."}
-    assert [request.url.path for request in upload.requests] == [f"/v1/accounts/{X}", f"/v1/accounts/{LINKEDIN}"]
+    assert result == {"error": "Not an account of this ViceVox workspace: linkedin @brand-co. Ask the agent to propose it again."}
+    assert [request.url.path for request in upload.requests] == [f"/v1/workspaces/{WS}/accounts"]
+
+
+def test_a_lookup_404_at_send_is_named(upload):
+    message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
+    upload.accounts(ACCOUNTS[:1], listed=0)
+    result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
+    assert result == {"error": "ViceVox answered HTTP 404 for GET /v1/accounts/{id}: linkedin @brand-co. Ask the agent to propose it again."}
+    assert upload.json_of("POST", f"/v1/workspaces/{WS}/media") == []
+
+
+def test_a_send_that_stops_before_the_post_says_nothing_was_posted(upload, monkeypatch):
+    monkeypatch.setattr(client, "DEADLINE_S", 0.05)
+    upload.route("PUT", UPLOAD, None, delay=1)
+    message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
+    result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
+    assert result == {"error": "ViceVox took too long. Nothing was posted. Send it again."}
+    assert upload.json_of("POST", f"/v1/workspaces/{WS}/content") == []
+
+
+def test_a_send_that_stops_in_the_post_can_be_sent_again(upload, monkeypatch):
+    monkeypatch.setattr(client, "DEADLINE_S", 0.05)
+    upload.route("POST", f"/v1/workspaces/{WS}/content", {"id": CONTENT, "status": "draft"}, status=201, delay=1)
+    message = proposal_message(upload, {"variants": VARIANTS})
+    result = send(FakeRuns(messages=[message]), message["artifact"]["vicevox_proposal"]["id"])
+    assert result == {"error": "ViceVox took too long to answer the post. Send it again: the same request key keeps it from posting twice."}
 
 
 def test_already_present_media_is_not_uploaded_again(upload):

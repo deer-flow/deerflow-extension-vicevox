@@ -4,12 +4,12 @@ import logging
 
 import httpx
 import pytest
-from conftest import ACCOUNTS, KEY, LINKEDIN, WS, X, tool_context
+from conftest import ACCOUNTS, KEY, LINKEDIN, NEXT, WS, X, tool_context
 from deerflow_extension_api import PluginToolResult
 
-from deerflow_extension_vicevox import client
-from deerflow_extension_vicevox.proposals import ARTIFACT_KEY, HOST_RESULT_BYTES, encoded_size
-from deerflow_extension_vicevox.tools import list_accounts, post_status, propose_post
+from deerflow_extension_vicevox import client, proposals
+from deerflow_extension_vicevox.proposals import ARTIFACT_KEY, HOST_RESULT_BYTES, MAX_LABEL_CHARS, MAX_PROPOSAL_BYTES, encoded_size, normalize
+from deerflow_extension_vicevox.tools import ACCOUNTS_PAGE, list_accounts, post_status, propose_post
 
 CONTENT = "0199d6a4-6f1e-7c1a-9b1e-0000000000c1"
 
@@ -24,17 +24,41 @@ def proposal_of(result: PluginToolResult):
 
 def test_accounts_lists_the_workspace(offline):
     result = run(list_accounts, {})
-    assert result["workspace_id"] == WS
+    assert result["workspace_id"] == WS and result["next_cursor"] is None
     assert [account["id"] for account in result["accounts"]] == [X, LINKEDIN]
     assert set(result["accounts"][0]) == {"id", "platform", "handle", "display_name", "status"}
     request = offline.calls()[-1]
     assert request.headers["Authorization"] == f"Bearer {KEY}"
-    assert request.url.params["limit"] == "100"
+    assert request.url.params["limit"] == str(ACCOUNTS_PAGE)
 
 
-def test_accounts_follow_the_cursor(offline):
-    offline.route("GET", f"/v1/workspaces/{WS}/accounts", lambda request: {"accounts": [{"id": request.url.params.get("cursor", "first")}], "next_cursor": None if "cursor" in request.url.params else "c2"})
-    assert [account["id"] for account in run(list_accounts, {})["accounts"]] == ["first", "c2"]
+def test_accounts_come_in_pages(offline):
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", lambda request: {"accounts": ACCOUNTS[1:], "next_cursor": None} if "cursor" in request.url.params else {"accounts": ACCOUNTS[:1], "next_cursor": X})
+    first = run(list_accounts, {})
+    assert [account["id"] for account in first["accounts"]] == [X] and first["next_cursor"] == X
+    second = run(list_accounts, {"cursor": first["next_cursor"]})
+    assert [account["id"] for account in second["accounts"]] == [LINKEDIN] and second["next_cursor"] is None
+    assert offline.calls()[-1].url.params["cursor"] == X
+
+
+def test_accounts_refuse_a_cursor_they_did_not_give(offline):
+    assert run(list_accounts, {"cursor": "page-2"}) == {"error": "cursor must be the next_cursor of an earlier call"}
+    assert offline.requests == []
+
+
+def test_an_accounts_page_always_fits_the_host_cap(offline):
+    # Every label far over its limit, and every character one that JSON escapes as \u0001.
+    long = "\x01" * 2_000
+    page = [{"id": f"0199d6a4-6f1e-7c1a-9b1e-{i:012d}", "platform": long, "handle": long, "display_name": long, "status": long} for i in range(ACCOUNTS_PAGE)]
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": page, "next_cursor": NEXT})
+    result = run(list_accounts, {})
+    assert len(result["accounts"]) == ACCOUNTS_PAGE and len(result["accounts"][0]["handle"]) == MAX_LABEL_CHARS
+    assert encoded_size(result) <= HOST_RESULT_BYTES
+
+
+def test_accounts_without_a_uuid_are_not_listed(offline):
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": [{"id": "acct-1", "platform": "x"}, ACCOUNTS[0]], "next_cursor": None})
+    assert [account["id"] for account in run(list_accounts, {})["accounts"]] == [X]
 
 
 @pytest.mark.parametrize(
@@ -42,7 +66,7 @@ def test_accounts_follow_the_cursor(offline):
     [
         ({"workspace_id": WS, "workspace_grants": []}, WS),
         ({"workspace_id": None, "workspace_grants": [{"workspace_id": WS}]}, WS),
-        ({"workspace_id": None, "workspace_grants": [{"workspace_id": WS}, {"workspace_id": "other"}]}, "The ViceVox API key reaches 2 workspaces; set workspace_id in the plugin config"),
+        ({"workspace_id": None, "workspace_grants": [{"workspace_id": WS}, {"workspace_id": "0199d6a4-6f1e-7c1a-9b1e-000000000003"}]}, "The ViceVox API key reaches 2 workspaces; set workspace_id in the plugin config"),
         ({"workspace_id": None, "workspace_grants": []}, "The ViceVox API key reaches no workspace"),
     ],
 )
@@ -97,7 +121,9 @@ VARIANTS = [{"account_id": X, "body": "New chart is out."}, {"account_id": LINKE
 def test_propose_post_sends_nothing(offline):
     body, proposal = propose({"variants": VARIANTS, "files": ["/mnt/user-data/outputs/chart.png"], "timezone": "Europe/Berlin"})
     assert body["sent"] is False and body["proposal_id"] == proposal["id"]
-    assert [(request.method, request.url.path) for request in offline.requests] == [("GET", f"/v1/accounts/{X}"), ("GET", f"/v1/accounts/{LINKEDIN}")]
+    # One listing request answers for a workspace of up to 200 accounts.
+    (request,) = offline.requests
+    assert (request.method, request.url.path, request.url.params["limit"]) == ("GET", f"/v1/workspaces/{WS}/accounts", "200")
     assert proposal["workspace_id"] == WS
     assert proposal["files"] == ["/mnt/user-data/outputs/chart.png"]
     assert proposal["timezone"] == "Europe/Berlin"
@@ -110,7 +136,7 @@ def test_propose_post_sends_nothing(offline):
 def test_propose_post_warns_about_inactive_accounts(offline):
     offline.accounts([{"id": X, "platform": "x", "handle": "brand", "status": "signed_out"}])
     body, _ = propose({"variants": VARIANTS[:1]})
-    assert "x brand" in body["warning"]
+    assert body["warning"] == f"These accounts are not active and cannot post until they are reconnected in ViceVox: {X}"
 
 
 @pytest.mark.parametrize(
@@ -170,39 +196,90 @@ def test_proposals_over_the_host_result_cap_are_refused(offline, variants):
 
 
 def test_the_largest_proposal_fits_the_host_result_cap(offline):
-    offline.accounts([{**account, "handle": "h" * 100, "status": "signed_out"} for account in MANY])
-    variants = [{"account_id": account["id"], "body": "x" * 5_440} for account in MANY]
-    result = run(propose_post, {"variants": variants, "title": "t" * 200, "files": [f"/mnt/user-data/outputs/{'f' * 400}{i}.png" for i in range(4)]})
-    assert result.artifact is not None
+    # 10 inactive accounts, every label far over its limit and JSON-escaped, and texts up to the proposal budget.
+    long = "\x01" * 2_000
+    offline.accounts([{**account, "platform": long, "handle": long, "status": "signed_out"} for account in MANY])
+    payload = {
+        "variants": [{"account_id": account["id"], "body": "x"} for account in MANY],
+        "title": "t" * 200,
+        "files": [f"/mnt/user-data/outputs/{'f' * 400}{i}.png" for i in range(4)],
+        "scheduled_at": "2099-01-05T09:00:00Z",
+        "timezone": "America/Argentina/ComodRivadavia",
+    }
+    room = MAX_PROPOSAL_BYTES - encoded_size(normalize(payload, allow_schedule=True))
+    for variant in payload["variants"]:
+        variant["body"] += "x" * (room // len(MANY))
+    result = run(propose_post, payload, tool_context(allow_schedule=True))
+    assert result.artifact is not None and json.loads(result.content)["warning"]
     assert encoded_size(host_envelope(result)) <= HOST_RESULT_BYTES
 
 
-def test_a_result_the_host_would_refuse_becomes_an_error(offline):
-    offline.accounts([{**account, "handle": "h" * 2_000, "status": "signed_out"} for account in MANY])
-    result = run(propose_post, {"variants": [{"account_id": account["id"], "body": "x" * 4_000} for account in MANY]})
+def test_a_result_the_host_would_refuse_becomes_an_error(offline, monkeypatch):
+    # Reachable only with a proposal budget larger than the host allows.
+    monkeypatch.setattr(proposals, "MAX_PROPOSAL_BYTES", HOST_RESULT_BYTES)
+    offline.accounts(MANY)
+    result = run(propose_post, {"variants": [{"account_id": account["id"], "body": "x" * 6_400} for account in MANY]})
     error = json.loads(result.content)["error"]
-    assert error.startswith("The proposal with its account details is too large for a DeerFlow tool result: ") and error.endswith(" bytes, at most 65,536. Propose fewer variants.")
+    assert error.startswith("The proposal is too large for a DeerFlow tool result: ") and error.endswith(" bytes, at most 65,536. Shorten the post texts.")
     assert result.artifact is None
 
 
-def test_accounts_are_checked_one_by_one(offline):
-    # A workspace larger than the listing's pages: only the named accounts are read.
-    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": MANY, "next_cursor": "more"})
-    body, proposal = propose({"variants": VARIANTS})
+def test_accounts_beyond_the_first_page_are_looked_up(offline):
+    offline.accounts(MANY + ACCOUNTS, listed=len(MANY))
+    body, proposal = propose({"variants": [*VARIANTS, {"account_id": MANY[0]["id"], "body": "x"}]})
     assert body["sent"] is False and proposal["workspace_id"] == WS
-    assert all(request.url.path.startswith("/v1/accounts/") for request in offline.requests)
+    assert sorted(request.url.path for request in offline.requests) == [f"/v1/accounts/{X}", f"/v1/accounts/{LINKEDIN}", f"/v1/workspaces/{WS}/accounts"]
+
+
+def test_account_lookups_run_at_the_same_time(offline, monkeypatch):
+    # Ten lookups of 0.2 s each fit in a 1 s deadline only when they run in parallel.
+    monkeypatch.setattr(client, "DEADLINE_S", 1.0)
+    offline.accounts(MANY, listed=0)
+    for account in MANY:
+        offline.route("GET", f"/v1/accounts/{account['id']}", {"workspace_id": WS, **account}, delay=0.2)
+    body, proposal = propose({"variants": [{"account_id": account["id"], "body": "x"} for account in MANY]})
+    assert body["sent"] is False and proposal is not None
 
 
 def test_an_account_of_another_workspace_is_refused(offline):
+    offline.accounts(ACCOUNTS, listed=1)
     offline.route("GET", f"/v1/accounts/{LINKEDIN}", {**ACCOUNTS[1], "workspace_id": "0199d6a4-6f1e-7c1a-9b1e-000000000003"})
     body, proposal = propose({"variants": VARIANTS})
     assert body == {"error": f"Not an account of this ViceVox workspace: {LINKEDIN}. List the accounts first."} and proposal is None
 
 
+def test_a_lookup_404_is_named(offline):
+    offline.accounts(ACCOUNTS[:1], listed=0)
+    body, proposal = propose({"variants": VARIANTS})
+    assert body == {"error": f"ViceVox answered HTTP 404 for GET /v1/accounts/{{id}}: {LINKEDIN}. List the accounts first."} and proposal is None
+
+
+def test_an_id_that_is_not_a_uuid_is_refused_without_a_lookup(offline):
+    offline.accounts(ACCOUNTS, listed=0)
+    body, proposal = propose({"variants": [{"account_id": "acct-1", "body": "x"}]})
+    assert body == {"error": "Not an account of this ViceVox workspace: acct-1. List the accounts first."} and proposal is None
+    assert [request.url.path for request in offline.requests] == [f"/v1/workspaces/{WS}/accounts"]
+
+
+def test_workspace_ids_compare_as_uuids(offline):
+    offline.accounts(ACCOUNTS, listed=0)
+    offline.route("GET", f"/v1/accounts/{X}", {**ACCOUNTS[0], "workspace_id": WS.upper()})
+    body, proposal = propose({"variants": VARIANTS[:1]}, tool_context(workspace_id=WS.upper()))
+    assert body["sent"] is False and proposal["workspace_id"] == WS
+
+
 def test_an_account_lookup_error_is_reported(offline):
+    offline.accounts(ACCOUNTS, listed=0)
     offline.route("GET", f"/v1/accounts/{X}", {"detail": "no grant"}, status=403)
     body, proposal = propose({"variants": VARIANTS})
     assert body == {"error": "ViceVox error: HTTP 403 (the API key lacks a permission for this): no grant"} and proposal is None
+
+
+def test_propose_post_stops_at_its_deadline(offline, monkeypatch):
+    monkeypatch.setattr(client, "DEADLINE_S", 0.05)
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": ACCOUNTS, "next_cursor": None}, delay=1)
+    body, proposal = propose({"variants": VARIANTS})
+    assert body == {"error": "ViceVox took too long. Try again."} and proposal is None
 
 
 def test_propose_needs_a_thread(offline):

@@ -6,6 +6,7 @@ for the user to send after the run, and read the result of a sent post."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import Any
@@ -13,9 +14,15 @@ from typing import Any
 from deerflow_extension_api import ModelTool, PluginToolResult
 
 from . import client
-from .proposals import ARTIFACT_KEY, HOST_RESULT_BYTES, MAX_BODY_CHARS, MAX_COMMENT_CHARS, MAX_FILES, MAX_PROPOSAL_BYTES, MAX_TITLE_CHARS, MAX_VARIANTS, ProposalError, encoded_size, normalize
+from .proposals import ARTIFACT_KEY, HOST_RESULT_BYTES, MAX_BODY_CHARS, MAX_COMMENT_CHARS, MAX_FILES, MAX_PROPOSAL_BYTES, MAX_TITLE_CHARS, MAX_VARIANTS, ProposalError, encoded_size, label, normalize
 
-ACCOUNTS_DESCRIPTION = "List the social accounts connected to the user's ViceVox workspace: id, platform, handle, name and status. Use the ids in a ViceVox post proposal. Only accounts with status 'active' can post."
+# Each listed account takes at most about 1.3 KB (an id and four labels), so a page stays under the host's 64 KiB.
+ACCOUNTS_PAGE = 40
+ACCOUNTS_DESCRIPTION = (
+    f"List the social accounts connected to the user's ViceVox workspace, {ACCOUNTS_PAGE} per call: id, platform, handle, "
+    "name and status. When next_cursor is set, call again with it for the next accounts. Use the ids in a ViceVox post "
+    "proposal. Only accounts with status 'active' can post."
+)
 PROPOSE_DESCRIPTION = (
     "Propose a social media post for the user's own accounts through ViceVox. It sends nothing: the user reviews the "
     "proposal after the run and sends it from the ViceVox entry in the conversation menu, and it lands in the ViceVox "
@@ -25,7 +32,11 @@ PROPOSE_DESCRIPTION = (
 )
 STATUS_DESCRIPTION = "Read the result of a post the user sent to ViceVox: its status and, per account, the post URL or the error."
 
-ACCOUNTS_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}, "additionalProperties": False}
+ACCOUNTS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"cursor": {"type": "string", "maxLength": 64, "description": "next_cursor of the previous call, for the next accounts."}},
+    "additionalProperties": False,
+}
 PROPOSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -69,21 +80,29 @@ def _missing_key() -> dict[str, str]:
     return _error(f"{client.API_KEY_ENV} is not configured")
 
 
+TOO_SLOW = "ViceVox took too long. Try again."
+
+
 def _account_view(account: dict) -> dict[str, Any]:
-    return {key: account.get(key) for key in ("id", "platform", "handle", "display_name", "status")}
+    return {"id": account["id"], **{key: label(account.get(key)) for key in ("platform", "handle", "display_name", "status")}}
 
 
 async def list_accounts(payload, context) -> dict[str, Any]:
+    cursor = payload.get("cursor") or None
+    if cursor is not None and not client.uuid_text(cursor):
+        return _error("cursor must be the next_cursor of an earlier call")
     key = client.api_key()
     if not key:
         return _missing_key()
     try:
-        async with client.session(key) as vicevox:
+        async with asyncio.timeout(client.DEADLINE_S), client.session(key) as vicevox:
             workspace = await vicevox.workspace(context.settings.get("workspace_id"))
-            accounts = await vicevox.accounts(workspace)
+            accounts, more = await vicevox.accounts(workspace, limit=ACCOUNTS_PAGE, cursor=client.uuid_text(cursor))
     except client.ViceVoxError as exc:
         return _error(str(exc))
-    return {"workspace_id": workspace, "accounts": [_account_view(account) for account in accounts]}
+    except TimeoutError:
+        return _error(TOO_SLOW)
+    return {"workspace_id": workspace, "accounts": [_account_view(account) for account in accounts], "next_cursor": more}
 
 
 def _result(body: dict[str, Any], proposal: dict[str, Any] | None = None) -> PluginToolResult:
@@ -101,21 +120,25 @@ async def propose_post(payload, context) -> PluginToolResult:
     if not key:
         return _result(_missing_key())
     try:
-        async with client.session(key) as vicevox:
+        async with asyncio.timeout(client.DEADLINE_S), client.session(key) as vicevox:
             workspace = await vicevox.workspace(context.settings.get("workspace_id"))
-            accounts = await vicevox.workspace_accounts(workspace, [variant["account_id"] for variant in proposal["variants"]])
+            membership = await vicevox.workspace_accounts(workspace, [variant["account_id"] for variant in proposal["variants"]])
     except client.ViceVoxError as exc:
         return _result(_error(str(exc)))
-    unknown = [variant["account_id"] for variant in proposal["variants"] if variant["account_id"] not in accounts]
-    if unknown:
-        return _result(_error(f"Not an account of this ViceVox workspace: {', '.join(unknown)}. List the accounts first."))
+    except TimeoutError:
+        return _result(_error(TOO_SLOW))
+    problem = membership.problem()
+    if problem:
+        return _result(_error(f"{problem} List the accounts first."))
+    accounts = membership.found
     for variant in proposal["variants"]:
         account = accounts[variant["account_id"]]
-        variant["platform"] = account.get("platform")
-        variant["handle"] = account.get("handle")
+        # Labels have a length limit, so the account details always fit next to the texts.
+        variant["platform"] = label(account.get("platform"))
+        variant["handle"] = label(account.get("handle"))
     proposal["id"] = str(uuid.uuid4())
     proposal["workspace_id"] = workspace
-    inactive = [f"{variant['platform']} {variant['handle']}" for variant in proposal["variants"] if accounts[variant["account_id"]].get("status") != "active"]
+    inactive = [variant["account_id"] for variant in proposal["variants"] if accounts[variant["account_id"]].get("status") != "active"]
     body = {
         "proposal_id": proposal["id"],
         "sent": False,
@@ -128,7 +151,7 @@ async def propose_post(payload, context) -> PluginToolResult:
     # The same measure as the host, so the model gets a message it can act on.
     size = encoded_size({"content": result.content, "artifact": result.artifact})
     if size > HOST_RESULT_BYTES:
-        return _result(_error(f"The proposal with its account details is too large for a DeerFlow tool result: {size:,} bytes, at most {HOST_RESULT_BYTES:,}. Propose fewer variants."))
+        return _result(_error(f"The proposal is too large for a DeerFlow tool result: {size:,} bytes, at most {HOST_RESULT_BYTES:,}. Shorten the post texts."))
     return result
 
 
@@ -141,11 +164,13 @@ async def post_status(payload, context) -> dict[str, Any]:
     if not key:
         return _missing_key()
     try:
-        async with client.session(key) as vicevox:
+        async with asyncio.timeout(client.DEADLINE_S), client.session(key) as vicevox:
             workspace = await vicevox.workspace(context.settings.get("workspace_id"))
             content = await vicevox.request("GET", f"/v1/workspaces/{workspace}/content/{content_id}")
     except client.ViceVoxError as exc:
         return _error(str(exc))
+    except TimeoutError:
+        return _error(TOO_SLOW)
     if not isinstance(content, dict):
         return _error("ViceVox returned an unexpected response format")
     variants = content.get("variants") if isinstance(content.get("variants"), list) else []

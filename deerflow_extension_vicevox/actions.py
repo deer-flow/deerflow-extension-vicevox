@@ -25,8 +25,6 @@ from .proposals import MAX_FILE_BYTES, ProposalError, from_state, mime_type, nor
 
 logger = logging.getLogger(__name__)
 
-# Backend actions get 30 seconds from the host; stop first with a message.
-SEND_DEADLINE_S = 26.0
 READY_POLLS = 6
 READY_POLL_S = 0.5
 BUSY = ("uploading", "processing")
@@ -101,7 +99,7 @@ def _account_name(variant: dict[str, Any]) -> str:
     return variant["account_id"]
 
 
-async def _send(context, thread_id: str, proposal: dict[str, Any], key: str) -> dict[str, Any]:
+async def _send(context, thread_id: str, proposal: dict[str, Any], key: str, progress: dict[str, bool]) -> dict[str, Any]:
     runs = _runs(context)
     files = []
     for path in proposal["files"]:
@@ -116,12 +114,13 @@ async def _send(context, thread_id: str, proposal: dict[str, Any], key: str) -> 
     async with client.session(key) as vicevox:
         workspace = await vicevox.workspace(context.settings.get("workspace_id"))
         # The settings or the workspace may have changed since the proposal was made.
-        if proposal["workspace_id"] != workspace:
+        if client.uuid_text(proposal["workspace_id"]) != workspace:
             raise ProposalError("This proposal was made for another ViceVox workspace. Ask the agent to propose it again.")
-        accounts = await vicevox.workspace_accounts(workspace, [variant["account_id"] for variant in proposal["variants"]])
-        gone = [_account_name(variant) for variant in proposal["variants"] if variant["account_id"] not in accounts]
-        if gone:
-            raise ProposalError(f"No longer in the ViceVox workspace: {', '.join(gone)}. Ask the agent to propose it again.")
+        membership = await vicevox.workspace_accounts(workspace, [variant["account_id"] for variant in proposal["variants"]])
+        names = {variant["account_id"]: _account_name(variant) for variant in proposal["variants"]}
+        problem = membership.problem(names.__getitem__)
+        if problem:
+            raise ProposalError(f"{problem} Ask the agent to propose it again.")
         idempotency_key = request_key(context.principal.user_id, thread_id, workspace, proposal, [hashlib.sha256(data).hexdigest() for _, data in files])
         media = [await _upload(vicevox, workspace, path, data) for path, data in files]
         body: dict[str, Any] = {
@@ -139,6 +138,7 @@ async def _send(context, thread_id: str, proposal: dict[str, Any], key: str) -> 
         }
         if proposal["scheduled_at"]:
             body["scheduled_at"] = proposal["scheduled_at"]
+        progress["posting"] = True
         created = await vicevox.request("POST", f"/v1/workspaces/{workspace}/content", json=body, headers={"Idempotency-Key": idempotency_key})
     if not isinstance(created, dict) or not isinstance(created.get("id"), str):
         raise client.ViceVoxError("ViceVox returned an unexpected response format")
@@ -166,18 +166,21 @@ async def send_proposal(payload, context) -> dict[str, Any]:
     key = client.api_key()
     if not key:
         return {"error": f"{client.API_KEY_ENV} is not configured on the Gateway."}
+    progress = {"posting": False}
     try:
         if not proposal["schedule_allowed"]:
             raise ProposalError("Scheduling is off in this deployment. Ask for a draft instead.")
         # Check the schedule again: it may have passed since the proposal was made.
         normalize(proposal, allow_schedule=True)
-        async with asyncio.timeout(SEND_DEADLINE_S):
-            return await _send(context, thread_id, proposal, key)
+        async with asyncio.timeout(client.DEADLINE_S):
+            return await _send(context, thread_id, proposal, key, progress)
     except (ProposalError, client.ViceVoxError) as exc:
         return {"error": str(exc)}
     except TimeoutError:
         logger.error("ViceVox send timed out")
-        return {"error": "ViceVox took too long. Send it again: the same request key keeps it from posting twice."}
+        if progress["posting"]:
+            return {"error": "ViceVox took too long to answer the post. Send it again: the same request key keeps it from posting twice."}
+        return {"error": "ViceVox took too long. Nothing was posted. Send it again."}
 
 
 ACTIONS = (

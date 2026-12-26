@@ -15,7 +15,8 @@ import asyncio
 import logging
 import os
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -26,6 +27,10 @@ logger = logging.getLogger(__name__)
 API_BASE = "https://api.vicevox.com"
 API_KEY_ENV = "VICEVOX_API_KEY"
 REQUEST_TIMEOUT_S = 8.0
+# The host gives a tool handler and a backend action 30 seconds; stop first with a message.
+DEADLINE_S = 26.0
+# The API's largest page: one request answers for the accounts of most workspaces.
+MAX_PAGE = 200
 _DETAIL_CHARS = 300
 
 # Failures an operator or the agent can act on; any other status reports its code.
@@ -44,6 +49,31 @@ class ViceVoxError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+def uuid_text(value: object) -> str | None:
+    """``value`` in canonical UUID form, or None. ViceVox ids are UUIDs."""
+    try:
+        return str(uuid.UUID(value)) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class Membership:
+    """Which of the requested accounts are in the workspace."""
+
+    found: dict[str, dict]  # requested id -> account
+    missing: tuple[str, ...]  # not accounts of the workspace
+    not_found: tuple[str, ...]  # GET /v1/accounts/{id} answered 404
+
+    def problem(self, label: Callable[[str], str] = str) -> str | None:
+        parts = []
+        if self.missing:
+            parts.append(f"Not an account of this ViceVox workspace: {', '.join(map(label, self.missing))}.")
+        if self.not_found:
+            parts.append(f"ViceVox answered HTTP 404 for GET /v1/accounts/{{id}}: {', '.join(map(label, self.not_found))}.")
+        return " ".join(parts) or None
 
 
 def api_key() -> str | None:
@@ -122,57 +152,64 @@ class ViceVox:
     async def workspace(self, configured: object) -> str:
         """The configured workspace, else the one workspace the key reaches."""
         if isinstance(configured, str) and configured.strip():
-            return configured.strip()
+            # Canonical, so ids compare equal whatever their case.
+            return uuid_text(configured.strip()) or configured.strip()
         me = await self.request("GET", "/v1/me")
         if not isinstance(me, dict):
             raise ViceVoxError("ViceVox returned an unexpected response format")
-        if isinstance(me.get("workspace_id"), str):
-            return me["workspace_id"]
-        grants = [grant.get("workspace_id") for grant in me.get("workspace_grants") or [] if isinstance(grant, dict)]
-        grants = [grant for grant in grants if isinstance(grant, str)]
+        if uuid_text(me.get("workspace_id")):
+            return uuid_text(me["workspace_id"])
+        grants = [uuid_text(grant.get("workspace_id")) for grant in me.get("workspace_grants") or [] if isinstance(grant, dict)]
+        grants = [grant for grant in grants if grant]
         if len(grants) == 1:
             return grants[0]
         if not grants:
             raise ViceVoxError("The ViceVox API key reaches no workspace")
         raise ViceVoxError(f"The ViceVox API key reaches {len(grants)} workspaces; set workspace_id in the plugin config")
 
-    async def accounts(self, workspace: str, *, pages: int = 3) -> list[dict]:
-        accounts: list[dict] = []
-        cursor = None
-        for _ in range(pages):
-            params = {"limit": 100, **({"cursor": cursor} if cursor else {})}
-            page = await self.request("GET", f"/v1/workspaces/{workspace}/accounts", params=params)
-            if not isinstance(page, dict) or not isinstance(page.get("accounts"), list):
-                raise ViceVoxError("ViceVox returned an unexpected response format")
-            accounts.extend(item for item in page["accounts"] if isinstance(item, dict) and isinstance(item.get("id"), str))
-            cursor = page.get("next_cursor")
-            if not isinstance(cursor, str):
-                break
-        return accounts
+    async def accounts(self, workspace: str, *, limit: int, cursor: str | None = None) -> tuple[list[dict], str | None]:
+        """One page of the workspace's accounts, with canonical ids, and the cursor of the next page."""
+        params = {"limit": limit, **({"cursor": cursor} if cursor else {})}
+        page = await self.request("GET", f"/v1/workspaces/{workspace}/accounts", params=params)
+        if not isinstance(page, dict) or not isinstance(page.get("accounts"), list):
+            raise ViceVoxError("ViceVox returned an unexpected response format")
+        accounts = [{**item, "id": uuid_text(item.get("id"))} for item in page["accounts"] if isinstance(item, dict) and uuid_text(item.get("id"))]
+        return accounts, uuid_text(page.get("next_cursor"))
 
-    async def workspace_accounts(self, workspace: str, ids: Iterable[str]) -> dict[str, dict]:
-        """The accounts among ``ids`` that are in the workspace, by id.
+    async def _account(self, account_id: str) -> dict | None:
+        """One account by id; None when ViceVox answers 404."""
+        try:
+            account = await self.request("GET", f"/v1/accounts/{account_id}")
+        except ViceVoxError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if not isinstance(account, dict) or not isinstance(account.get("id"), str):
+            raise ViceVoxError("ViceVox returned an unexpected response format")
+        return account
 
-        One ``GET /v1/accounts/{id}`` each, so the answer does not depend on
-        how many accounts the workspace has.
+    async def workspace_accounts(self, workspace: str, ids: Iterable[str]) -> Membership:
+        """Which of ``ids`` are accounts of the workspace.
+
+        One listing request answers for a workspace of up to ``MAX_PAGE``
+        accounts. Only when the workspace has more, the ids that are not on
+        the first page are read with ``GET /v1/accounts/{id}``, all at once.
         """
-        found: dict[str, dict] = {}
-        for account_id in ids:
-            try:
-                path_id = str(uuid.UUID(account_id))
-            except ValueError:
-                continue
-            try:
-                account = await self.request("GET", f"/v1/accounts/{path_id}")
-            except ViceVoxError as exc:
-                if exc.status == 404:
-                    continue
-                raise
-            if not isinstance(account, dict) or not isinstance(account.get("id"), str):
-                raise ViceVoxError("ViceVox returned an unexpected response format")
-            if account.get("workspace_id") == workspace:
+        ids = list(ids)
+        listed, more = await self.accounts(workspace, limit=MAX_PAGE)
+        by_id = {account["id"]: account for account in listed}
+        found = {account_id: by_id[uuid_text(account_id)] for account_id in ids if uuid_text(account_id) in by_id}
+        rest = [account_id for account_id in ids if account_id not in found and uuid_text(account_id) and more]
+        answers = await asyncio.gather(*(self._account(uuid_text(account_id)) for account_id in rest), return_exceptions=True)
+        for answer in answers:
+            if isinstance(answer, BaseException):
+                raise answer
+        not_found = tuple(account_id for account_id, account in zip(rest, answers, strict=True) if account is None)
+        for account_id, account in zip(rest, answers, strict=True):
+            if account is not None and uuid_text(account.get("workspace_id")) == workspace:
                 found[account_id] = account
-        return found
+        missing = tuple(account_id for account_id in ids if account_id not in found and account_id not in not_found)
+        return Membership(found, missing, not_found)
 
 
 class session:

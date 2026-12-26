@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -19,6 +20,7 @@ ACCOUNTS = [
     {"id": X, "platform": "x", "handle": "brand", "display_name": "Brand", "status": "active", "workspace_id": WS},
     {"id": LINKEDIN, "platform": "linkedin", "handle": "brand-co", "display_name": "Brand Co", "status": "active", "workspace_id": WS},
 ]
+NEXT = "0199d6a4-6f1e-7c1a-9b1e-0000000000ff"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
 
@@ -29,26 +31,32 @@ class Offline:
     routes: dict[tuple[str, str], Any] = field(default_factory=dict)
     requests: list[httpx.Request] = field(default_factory=list)
 
-    def route(self, method: str, path: str, body: Any = None, status: int = 200, headers: dict[str, str] | None = None) -> None:
-        self.routes[(method, path)] = (status, body, headers or {})
+    def route(self, method: str, path: str, body: Any = None, status: int = 200, headers: dict[str, str] | None = None, delay: float = 0) -> None:
+        self.routes[(method, path)] = (status, body, headers or {}, delay)
 
-    def handle(self, request: httpx.Request) -> httpx.Response:
+    async def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         key = (request.method, request.url.path if request.url.host == "api.vicevox.com" else str(request.url))
         if key not in self.routes:
             return httpx.Response(404, json={"type": "https://vicevox.com/problems/not-found", "title": "Not found", "status": 404, "detail": "no route"})
-        status, body, headers = self.routes[key]
+        status, body, headers, delay = self.routes[key]
+        if delay:
+            await asyncio.sleep(delay)
         if isinstance(body, Exception):
             raise body
         if callable(body):
             body = body(request)
         return httpx.Response(status, json=body, headers=headers) if body is not None else httpx.Response(status, headers=headers)
 
-    def accounts(self, accounts: list[dict[str, Any]]) -> None:
-        """The workspace's accounts: the listing and one GET per account."""
+    def accounts(self, accounts: list[dict[str, Any]], *, listed: int | None = None) -> None:
+        """The workspace's accounts: the listing and one GET per account.
+
+        With ``listed``, the listing shows only that many and has a next page.
+        """
         for key in [key for key in self.routes if key[0] == "GET" and key[1].startswith("/v1/accounts/")]:
             del self.routes[key]
-        self.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": accounts, "next_cursor": None})
+        page = accounts if listed is None else accounts[:listed]
+        self.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": page, "next_cursor": None if listed is None else page[-1]["id"] if page else NEXT})
         for account in accounts:
             self.route("GET", f"/v1/accounts/{account['id']}", {"workspace_id": WS, **account})
 

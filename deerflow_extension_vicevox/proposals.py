@@ -24,8 +24,13 @@ MAX_COMMENT_CHARS = 2_000
 MAX_TITLE_CHARS = 200
 MAX_PATH_CHARS = 512
 MAX_FILES = 4
+# Platform, handle, name and status of an account, as ViceVox gives them, are
+# cut to this length, so their size has a limit.
+MAX_LABEL_CHARS = 48
 # The host refuses a tool result above 64 KiB (content and artifact as UTF-8
-# JSON). The proposal gets 56 KiB; ids, accounts and the reply take the rest.
+# JSON). The proposal gets 56 KiB. The reply, the ids and the cut labels of at
+# most 10 accounts take less than the 8 KiB that is left, also when every
+# character of a label needs a JSON escape (a test checks the worst case).
 HOST_RESULT_BYTES = 64 * 1024
 MAX_PROPOSAL_BYTES = 56 * 1024
 MAX_FILE_BYTES = 2 * 1024 * 1024  # the host's read_artifact cap
@@ -57,6 +62,13 @@ def output_path(value: object) -> str:
     if posixpath.splitext(path)[1].lower() not in FILE_TYPES:
         raise ProposalError("Files must be JPEG, PNG, WebP or GIF images, or PDFs")
     return path
+
+
+def label(value: object) -> str | None:
+    """A text from an account, cut to ``MAX_LABEL_CHARS``."""
+    if not isinstance(value, str):
+        return None
+    return value if len(value) <= MAX_LABEL_CHARS else value[: MAX_LABEL_CHARS - 1] + "…"
 
 
 def encoded_size(value: object) -> int:
@@ -194,8 +206,8 @@ def from_state(state: object, *, allow_schedule: bool) -> list[dict[str, Any]]:
         accounts = {item.get("account_id"): item for item in proposal["variants"] if isinstance(item, Mapping)}
         for variant in checked["variants"]:
             account = accounts.get(variant["account_id"], {})
-            variant["platform"] = account.get("platform") if isinstance(account.get("platform"), str) else None
-            variant["handle"] = account.get("handle") if isinstance(account.get("handle"), str) else None
+            variant["platform"] = label(account.get("platform"))
+            variant["handle"] = label(account.get("handle"))
         checked["id"] = proposal["id"]
         checked["workspace_id"] = proposal.get("workspace_id") if isinstance(proposal.get("workspace_id"), str) else None
         checked["schedule_allowed"] = allow_schedule or checked["scheduled_at"] is None
