@@ -2,7 +2,7 @@ import asyncio
 import uuid
 
 import pytest
-from conftest import KEY, LINKEDIN, PNG, WS, X, FakeRuns, action_context, tool_context
+from conftest import KEY, LINKEDIN, PNG, WS, FakeRuns, X, action_context, tool_context
 from deerflow_extension_api import AgentRunError
 
 from deerflow_extension_vicevox.actions import list_proposals, send_proposal
@@ -159,4 +159,3 @@ def test_schedule_is_sent_when_allowed(upload):
 
 def test_unknown_proposal(upload):
     assert send(FakeRuns(), "missing") == {"error": "This proposal is no longer in the conversation."}
-

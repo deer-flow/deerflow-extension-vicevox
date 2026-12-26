@@ -15,10 +15,7 @@ from deerflow_extension_api import ModelTool, PluginToolResult
 from . import client
 from .proposals import ARTIFACT_KEY, MAX_BODY_CHARS, MAX_COMMENT_CHARS, MAX_FILES, MAX_TITLE_CHARS, MAX_VARIANTS, ProposalError, normalize
 
-ACCOUNTS_DESCRIPTION = (
-    "List the social accounts connected to the user's ViceVox workspace: id, platform, handle, name and status. "
-    "Use the ids in a ViceVox post proposal. Only accounts with status 'active' can post."
-)
+ACCOUNTS_DESCRIPTION = "List the social accounts connected to the user's ViceVox workspace: id, platform, handle, name and status. Use the ids in a ViceVox post proposal. Only accounts with status 'active' can post."
 PROPOSE_DESCRIPTION = (
     "Propose a social media post for the user's own accounts through ViceVox. It sends nothing: the user reviews the "
     "proposal after the run and sends it from the ViceVox entry in the conversation menu, and it lands in the ViceVox "
