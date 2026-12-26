@@ -44,6 +44,14 @@ class Offline:
             body = body(request)
         return httpx.Response(status, json=body, headers=headers) if body is not None else httpx.Response(status, headers=headers)
 
+    def accounts(self, accounts: list[dict[str, Any]]) -> None:
+        """The workspace's accounts: the listing and one GET per account."""
+        for key in [key for key in self.routes if key[0] == "GET" and key[1].startswith("/v1/accounts/")]:
+            del self.routes[key]
+        self.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": accounts, "next_cursor": None})
+        for account in accounts:
+            self.route("GET", f"/v1/accounts/{account['id']}", {"workspace_id": WS, **account})
+
     def calls(self, method: str | None = None) -> list[httpx.Request]:
         return [request for request in self.requests if method is None or request.method == method]
 
@@ -57,7 +65,7 @@ def offline(monkeypatch):
     monkeypatch.setenv(client.API_KEY_ENV, KEY)
     # Only the factory changes; the real AsyncClient still runs.
     monkeypatch.setattr(client, "_new_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(transport.handle)))
-    transport.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": ACCOUNTS, "next_cursor": None})
+    transport.accounts(ACCOUNTS)
     return transport
 
 

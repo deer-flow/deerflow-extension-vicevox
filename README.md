@@ -45,12 +45,13 @@ receive the conversation and user context that the proposal flow needs.
 
 ## What the agent can do
 
-- **accounts** lists the workspace's connected accounts: id, platform,
-  handle, name and status.
+- **accounts** lists the workspace's connected accounts (at most 300): id,
+  platform, handle, name and status.
 - **propose_post** takes `variants` (`account_id`, `body`, optional
   `first_comment`), optional `files`, `title`, `timezone` and, only when
-  `allow_schedule` is on, `scheduled_at`. It checks the accounts against the
-  workspace and returns a proposal id. It sends nothing. The proposal is the
+  `allow_schedule` is on, `scheduled_at`. It checks each account against the
+  workspace with `GET /v1/accounts/{id}`, so the size of the workspace does not
+  matter, and returns a proposal id. It sends nothing. The proposal is the
   tool result's artifact in the thread state.
 - **post_status** reads a sent post back: its status and, per account, the
   post URL or the error.
@@ -60,9 +61,11 @@ JPEG, PNG, WebP or GIF images and PDFs, at most 4 per post and 2 MiB each (the
 host's `read_artifact` limit). Video needs larger reads from the host and is
 left for later.
 
-All texts of one proposal together take at most 56 KiB as UTF-8 JSON, because
-the host refuses a tool result above 64 KiB. A longer proposal gets an error
-that tells the model to shorten it.
+The host refuses a tool result above 64 KiB. All texts of one proposal
+together take at most 56 KiB as UTF-8 JSON. The rest is for the reply, the
+ids and the platform and handle of each account, and the whole result is
+measured again before it goes to the host. Past either limit the model gets an
+error that says what to cut.
 
 ## Sending
 
@@ -77,7 +80,7 @@ writes to ViceVox:
   host checks the owner, allows output files of that thread only and refuses
   symlinks. The bytes must match the file type.
 - It checks that the configured workspace is still the proposal's workspace
-  and that each account is still in it.
+  and that each account is still in it, again with `GET /v1/accounts/{id}`.
 - Each file goes to the ViceVox media library (`POST /media`, a `PUT` to the
   signed upload URL without the API key, then `finalize`). A file the library
   already has is not uploaded again. A file that ViceVox still processes after

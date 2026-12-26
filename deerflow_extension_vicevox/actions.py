@@ -118,7 +118,7 @@ async def _send(context, thread_id: str, proposal: dict[str, Any], key: str) -> 
         # The settings or the workspace may have changed since the proposal was made.
         if proposal["workspace_id"] != workspace:
             raise ProposalError("This proposal was made for another ViceVox workspace. Ask the agent to propose it again.")
-        accounts = {account["id"] for account in await vicevox.accounts(workspace)}
+        accounts = await vicevox.workspace_accounts(workspace, [variant["account_id"] for variant in proposal["variants"]])
         gone = [_account_name(variant) for variant in proposal["variants"] if variant["account_id"] not in accounts]
         if gone:
             raise ProposalError(f"No longer in the ViceVox workspace: {', '.join(gone)}. Ask the agent to propose it again.")

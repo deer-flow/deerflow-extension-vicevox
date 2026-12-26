@@ -47,7 +47,9 @@ class ProposalError(ValueError):
 
 def output_path(value: object) -> str:
     """A canonical path strictly inside the thread's outputs directory."""
-    if not isinstance(value, str) or not value.strip() or len(value) > MAX_PATH_CHARS or "\\" in value or "\x00" in value:
+    if isinstance(value, str) and len(value) > MAX_PATH_CHARS:
+        raise ProposalError(f"A file path is longer than {MAX_PATH_CHARS} characters")
+    if not isinstance(value, str) or not value.strip() or "\\" in value or "\x00" in value:
         raise ProposalError("Each file must be a path under /mnt/user-data/outputs/")
     path = posixpath.normpath("/" + value.strip().lstrip("/"))
     if not path.startswith(OUTPUTS) or path == OUTPUTS.rstrip("/"):

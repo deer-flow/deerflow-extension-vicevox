@@ -4,7 +4,7 @@ import logging
 
 import httpx
 import pytest
-from conftest import KEY, LINKEDIN, WS, X, tool_context
+from conftest import ACCOUNTS, KEY, LINKEDIN, WS, X, tool_context
 from deerflow_extension_api import PluginToolResult
 
 from deerflow_extension_vicevox import client
@@ -97,7 +97,7 @@ VARIANTS = [{"account_id": X, "body": "New chart is out."}, {"account_id": LINKE
 def test_propose_post_sends_nothing(offline):
     body, proposal = propose({"variants": VARIANTS, "files": ["/mnt/user-data/outputs/chart.png"], "timezone": "Europe/Berlin"})
     assert body["sent"] is False and body["proposal_id"] == proposal["id"]
-    assert [request.method for request in offline.requests] == ["GET"]
+    assert [(request.method, request.url.path) for request in offline.requests] == [("GET", f"/v1/accounts/{X}"), ("GET", f"/v1/accounts/{LINKEDIN}")]
     assert proposal["workspace_id"] == WS
     assert proposal["files"] == ["/mnt/user-data/outputs/chart.png"]
     assert proposal["timezone"] == "Europe/Berlin"
@@ -108,7 +108,7 @@ def test_propose_post_sends_nothing(offline):
 
 
 def test_propose_post_warns_about_inactive_accounts(offline):
-    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": [{"id": X, "platform": "x", "handle": "brand", "status": "signed_out"}]})
+    offline.accounts([{"id": X, "platform": "x", "handle": "brand", "status": "signed_out"}])
     body, _ = propose({"variants": VARIANTS[:1]})
     assert "x brand" in body["warning"]
 
@@ -125,7 +125,7 @@ def test_propose_post_warns_about_inactive_accounts(offline):
         ({"variants": VARIANTS, "scheduled_at": "2099-01-01T09:00:00Z"}, "Scheduling is off in this deployment; leave scheduled_at empty and the post becomes a draft"),
         ({"variants": VARIANTS, "timezone": "Mars/Base"}, "timezone must be an IANA name such as Europe/Berlin"),
         ({"variants": [{"account_id": X, "body": "x" * 10_001}]}, "body is longer than 10,000 characters"),
-        ({"variants": VARIANTS, "files": ["/mnt/user-data/outputs/" + "a" * 600 + ".png"]}, "Each file must be a path under /mnt/user-data/outputs/"),
+        ({"variants": VARIANTS, "files": ["/mnt/user-data/outputs/" + "a" * 600 + ".png"]}, "A file path is longer than 512 characters"),
     ],
 )
 def test_propose_post_refusals(offline, payload, error):
@@ -164,13 +164,13 @@ def host_envelope(result: PluginToolResult) -> dict:
     ],
 )
 def test_proposals_over_the_host_result_cap_are_refused(offline, variants):
-    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": MANY})
+    offline.accounts(MANY)
     body, proposal = propose({"variants": variants})
     assert body["error"].startswith("The post texts are too long together: ") and proposal is None
 
 
 def test_the_largest_proposal_fits_the_host_result_cap(offline):
-    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": [{**account, "handle": "h" * 100, "status": "signed_out"} for account in MANY]})
+    offline.accounts([{**account, "handle": "h" * 100, "status": "signed_out"} for account in MANY])
     variants = [{"account_id": account["id"], "body": "x" * 5_440} for account in MANY]
     result = run(propose_post, {"variants": variants, "title": "t" * 200, "files": [f"/mnt/user-data/outputs/{'f' * 400}{i}.png" for i in range(4)]})
     assert result.artifact is not None
@@ -178,10 +178,31 @@ def test_the_largest_proposal_fits_the_host_result_cap(offline):
 
 
 def test_a_result_the_host_would_refuse_becomes_an_error(offline):
-    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": [{**account, "handle": "h" * 2_000, "status": "signed_out"} for account in MANY]})
+    offline.accounts([{**account, "handle": "h" * 2_000, "status": "signed_out"} for account in MANY])
     result = run(propose_post, {"variants": [{"account_id": account["id"], "body": "x" * 4_000} for account in MANY]})
-    assert json.loads(result.content) == {"error": "The proposal is too large for a DeerFlow tool result. Shorten the post texts or propose fewer variants."}
+    error = json.loads(result.content)["error"]
+    assert error.startswith("The proposal with its account details is too large for a DeerFlow tool result: ") and error.endswith(" bytes, at most 65,536. Propose fewer variants.")
     assert result.artifact is None
+
+
+def test_accounts_are_checked_one_by_one(offline):
+    # A workspace larger than the listing's pages: only the named accounts are read.
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": MANY, "next_cursor": "more"})
+    body, proposal = propose({"variants": VARIANTS})
+    assert body["sent"] is False and proposal["workspace_id"] == WS
+    assert all(request.url.path.startswith("/v1/accounts/") for request in offline.requests)
+
+
+def test_an_account_of_another_workspace_is_refused(offline):
+    offline.route("GET", f"/v1/accounts/{LINKEDIN}", {**ACCOUNTS[1], "workspace_id": "0199d6a4-6f1e-7c1a-9b1e-000000000003"})
+    body, proposal = propose({"variants": VARIANTS})
+    assert body == {"error": f"Not an account of this ViceVox workspace: {LINKEDIN}. List the accounts first."} and proposal is None
+
+
+def test_an_account_lookup_error_is_reported(offline):
+    offline.route("GET", f"/v1/accounts/{X}", {"detail": "no grant"}, status=403)
+    body, proposal = propose({"variants": VARIANTS})
+    assert body == {"error": "ViceVox error: HTTP 403 (the API key lacks a permission for this): no grant"} and proposal is None
 
 
 def test_propose_needs_a_thread(offline):

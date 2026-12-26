@@ -103,7 +103,7 @@ async def propose_post(payload, context) -> PluginToolResult:
     try:
         async with client.session(key) as vicevox:
             workspace = await vicevox.workspace(context.settings.get("workspace_id"))
-            accounts = {account["id"]: account for account in await vicevox.accounts(workspace)}
+            accounts = await vicevox.workspace_accounts(workspace, [variant["account_id"] for variant in proposal["variants"]])
     except client.ViceVoxError as exc:
         return _result(_error(str(exc)))
     unknown = [variant["account_id"] for variant in proposal["variants"] if variant["account_id"] not in accounts]
@@ -126,8 +126,9 @@ async def propose_post(payload, context) -> PluginToolResult:
         body["warning"] = f"These accounts are not active and cannot post until they are reconnected in ViceVox: {', '.join(inactive)}"
     result = _result(body, proposal)
     # The same measure as the host, so the model gets a message it can act on.
-    if encoded_size({"content": result.content, "artifact": result.artifact}) > HOST_RESULT_BYTES:
-        return _result(_error("The proposal is too large for a DeerFlow tool result. Shorten the post texts or propose fewer variants."))
+    size = encoded_size({"content": result.content, "artifact": result.artifact})
+    if size > HOST_RESULT_BYTES:
+        return _result(_error(f"The proposal with its account details is too large for a DeerFlow tool result: {size:,} bytes, at most {HOST_RESULT_BYTES:,}. Propose fewer variants."))
     return result
 
 

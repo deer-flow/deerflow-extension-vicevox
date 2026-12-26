@@ -14,7 +14,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Mapping
+import uuid
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import httpx
@@ -39,6 +40,10 @@ _STATUS_HINTS = {
 
 class ViceVoxError(Exception):
     """A failure whose message is safe to show the agent and the user."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def api_key() -> str | None:
@@ -72,7 +77,7 @@ def _status_error(response: httpx.Response, key: str) -> ViceVoxError:
     detail = _detail(response) if 400 <= status < 500 and status not in (401, 429) else ""
     if detail:
         message += f": {redact_secret(detail, key)}"
-    return ViceVoxError(message)
+    return ViceVoxError(message, status)
 
 
 class ViceVox:
@@ -144,6 +149,30 @@ class ViceVox:
             if not isinstance(cursor, str):
                 break
         return accounts
+
+    async def workspace_accounts(self, workspace: str, ids: Iterable[str]) -> dict[str, dict]:
+        """The accounts among ``ids`` that are in the workspace, by id.
+
+        One ``GET /v1/accounts/{id}`` each, so the answer does not depend on
+        how many accounts the workspace has.
+        """
+        found: dict[str, dict] = {}
+        for account_id in ids:
+            try:
+                path_id = str(uuid.UUID(account_id))
+            except ValueError:
+                continue
+            try:
+                account = await self.request("GET", f"/v1/accounts/{path_id}")
+            except ViceVoxError as exc:
+                if exc.status == 404:
+                    continue
+                raise
+            if not isinstance(account, dict) or not isinstance(account.get("id"), str):
+                raise ViceVoxError("ViceVox returned an unexpected response format")
+            if account.get("workspace_id") == workspace:
+                found[account_id] = account
+        return found
 
 
 class session:

@@ -124,10 +124,10 @@ def test_another_workspace_sends_nothing(upload):
 
 def test_an_account_removed_since_the_proposal_sends_nothing(upload):
     message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
-    upload.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": ACCOUNTS[:1], "next_cursor": None})
+    upload.accounts(ACCOUNTS[:1])
     result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
     assert result == {"error": "No longer in the ViceVox workspace: linkedin @brand-co. Ask the agent to propose it again."}
-    assert [request.method for request in upload.requests] == ["GET"]
+    assert [request.url.path for request in upload.requests] == [f"/v1/accounts/{X}", f"/v1/accounts/{LINKEDIN}"]
 
 
 def test_already_present_media_is_not_uploaded_again(upload):
@@ -157,7 +157,7 @@ def test_media_still_processing_is_an_error(upload, monkeypatch):
     message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
     result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
     assert result == {"error": "ViceVox is still processing chart.png. Send it again in a moment."}
-    assert len(upload.calls("GET")) == 1 + actions.READY_POLLS
+    assert len([request for request in upload.calls("GET") if request.url.path == f"/v1/workspaces/{WS}/media/{ASSET}"]) == actions.READY_POLLS
     assert upload.json_of("POST", f"/v1/workspaces/{WS}/content") == []
 
 
