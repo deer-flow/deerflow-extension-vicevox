@@ -52,14 +52,20 @@ def test_a_cursor_that_is_not_a_uuid_is_passed_through(offline):
 
 @pytest.mark.parametrize("cursor", ["c" * (client.MAX_CURSOR_CHARS + 1), 7])
 def test_accounts_refuse_a_cursor_they_cannot_have_given(offline, cursor):
-    assert run(list_accounts, {"cursor": cursor}) == {"error": "cursor must be the next_cursor of an earlier call"}
+    assert run(list_accounts, {"cursor": cursor}) == {"error": f"cursor must be the next_cursor of an earlier call (text, at most {client.MAX_CURSOR_CHARS} characters)"}
     assert offline.requests == []
 
 
 @pytest.mark.parametrize("next_cursor", ["c" * (client.MAX_CURSOR_CHARS + 1), 7, {"page": 2}])
-def test_a_next_cursor_that_is_not_text_is_reported(offline, next_cursor):
+def test_a_next_cursor_that_cannot_be_passed_back_keeps_the_page(offline, next_cursor):
     offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": ACCOUNTS, "next_cursor": next_cursor})
-    assert run(list_accounts, {}) == {"error": "ViceVox returned an unexpected response format"}
+    result = run(list_accounts, {})
+    assert [account["id"] for account in result["accounts"]] == [X, LINKEDIN] and result["next_cursor"] is None
+    assert result["note"] == "ViceVox has more accounts, but its next_cursor cannot be passed back, so this tool cannot list them."
+
+
+def test_the_last_page_has_no_note(offline):
+    assert "note" not in run(list_accounts, {})
 
 
 def test_accounts_stop_at_their_deadline(offline, monkeypatch):
@@ -253,10 +259,11 @@ def test_accounts_beyond_the_first_page_are_looked_up(offline):
     assert sorted(request.url.path for request in offline.requests) == [f"/v1/accounts/{X}", f"/v1/accounts/{LINKEDIN}", f"/v1/workspaces/{WS}/accounts"]
 
 
-def test_accounts_beyond_the_first_page_are_looked_up_after_any_cursor(offline):
-    # Only "there is a next page" counts, not the form of the cursor.
+@pytest.mark.parametrize("next_cursor", ["opaque-page-2", "c" * (client.MAX_CURSOR_CHARS + 1), 7])
+def test_accounts_beyond_the_first_page_are_looked_up_after_any_cursor(offline, next_cursor):
+    # Only "there is a next page" counts, not the form or the length of the cursor.
     offline.accounts(MANY + ACCOUNTS, listed=len(MANY))
-    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": MANY, "next_cursor": "opaque-page-2"})
+    offline.route("GET", f"/v1/workspaces/{WS}/accounts", {"accounts": MANY, "next_cursor": next_cursor})
     body, proposal = propose({"variants": VARIANTS})
     assert body["sent"] is False and proposal is not None
 
@@ -281,7 +288,7 @@ def test_an_account_of_another_workspace_is_refused(offline):
 def test_a_lookup_404_is_named(offline):
     offline.accounts(ACCOUNTS[:1], listed=0)
     body, proposal = propose({"variants": VARIANTS})
-    expected = f"Not an account of this ViceVox workspace: {LINKEDIN}. ViceVox answered HTTP 404 to GET /v1/accounts/{{id}} for {LINKEDIN}. List the accounts first."
+    expected = f"Not an account of this ViceVox workspace: {LINKEDIN}. ViceVox answered HTTP 404 to GET /v1/accounts/{{id}} for it. List the accounts first."
     assert body == {"error": expected} and proposal is None
 
 
@@ -356,3 +363,17 @@ def test_post_status_stops_at_its_deadline(offline, monkeypatch):
 def test_post_status_needs_a_content_id(offline):
     assert run(post_status, {"content_id": "../me"}) == {"error": "content_id must be the id that sending the proposal returned"}
     assert offline.requests == []
+
+
+@pytest.mark.parametrize(
+    ("missing", "not_found", "expected"),
+    [
+        ((), (), None),
+        (("a",), (), "Not an account of this ViceVox workspace: a."),
+        ((), ("a",), "Not an account of this ViceVox workspace: a. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for it."),
+        ((), ("a", "b"), "Not an account of this ViceVox workspace: a, b. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for all of them."),
+        (("a",), ("b",), "Not an account of this ViceVox workspace: a, b. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for b."),
+    ],
+)
+def test_each_absent_account_is_named_once(missing, not_found, expected):
+    assert client.Membership({}, missing, not_found).problem() == expected

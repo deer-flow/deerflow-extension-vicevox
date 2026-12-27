@@ -31,7 +31,7 @@ REQUEST_TIMEOUT_S = 8.0
 DEADLINE_S = 26.0
 # The API's largest page: one request answers for the accounts of most workspaces.
 MAX_PAGE = 200
-# A pagination cursor is opaque: any non-empty text up to this length.
+# A pagination cursor is opaque: any non-empty text up to this length. The API's cursor is a UUID (36 characters).
 MAX_CURSOR_CHARS = 512
 _DETAIL_CHARS = 300
 
@@ -76,17 +76,29 @@ class Membership:
             return None
         text = f"Not an account of this ViceVox workspace: {', '.join(map(label, absent))}."
         if self.not_found:
-            text += f" ViceVox answered HTTP 404 to GET /v1/accounts/{{id}} for {', '.join(map(label, self.not_found))}."
+            # Name each account once: list the 404s only when they are not all of the absent ones.
+            which = ("it" if len(absent) == 1 else "all of them") if len(self.not_found) == len(absent) else ", ".join(map(label, self.not_found))
+            text += f" ViceVox answered HTTP 404 to GET /v1/accounts/{{id}} for {which}."
         return text
 
 
-def next_cursor(value: object) -> str | None:
-    """The API's ``next_cursor`` as given: None only when there is no next page."""
+@dataclass(frozen=True)
+class Page:
+    """One page of a workspace's accounts."""
+
+    accounts: list[dict]
+    more: bool  # the API gave a next_cursor: there is a next page
+    cursor: str | None  # that next_cursor, when it can be passed back
+
+
+def next_page(value: object) -> tuple[bool, str | None]:
+    """Whether the API's ``next_cursor`` means a next page, and the cursor as given when it can be passed back.
+
+    A cursor that is not text or is longer than ``MAX_CURSOR_CHARS`` costs the caller the cursor, not the page.
+    """
     if value is None or value == "":
-        return None
-    if isinstance(value, str) and len(value) <= MAX_CURSOR_CHARS:
-        return value
-    raise ViceVoxError("ViceVox returned an unexpected response format")
+        return False, None
+    return True, value if isinstance(value, str) and len(value) <= MAX_CURSOR_CHARS else None
 
 
 def api_key() -> str | None:
@@ -180,14 +192,14 @@ class ViceVox:
             raise ViceVoxError("The ViceVox API key reaches no workspace")
         raise ViceVoxError(f"The ViceVox API key reaches {len(grants)} workspaces; set workspace_id in the plugin config")
 
-    async def accounts(self, workspace: str, *, limit: int, cursor: str | None = None) -> tuple[list[dict], str | None]:
-        """One page of the workspace's accounts, with canonical ids, and the cursor of the next page as the API gave it."""
+    async def accounts(self, workspace: str, *, limit: int, cursor: str | None = None) -> Page:
+        """One page of the workspace's accounts, with canonical ids."""
         params = {"limit": limit, **({"cursor": cursor} if cursor else {})}
         page = await self.request("GET", f"/v1/workspaces/{workspace}/accounts", params=params)
         if not isinstance(page, dict) or not isinstance(page.get("accounts"), list):
             raise ViceVoxError("ViceVox returned an unexpected response format")
         accounts = [{**item, "id": uuid_text(item.get("id"))} for item in page["accounts"] if isinstance(item, dict) and uuid_text(item.get("id"))]
-        return accounts, next_cursor(page.get("next_cursor"))
+        return Page(accounts, *next_page(page.get("next_cursor")))
 
     async def _account(self, account_id: str) -> dict | None:
         """One account by id; None when ViceVox answers 404."""
@@ -209,10 +221,11 @@ class ViceVox:
         the first page are read with ``GET /v1/accounts/{id}``, all at once.
         """
         ids = list(ids)
-        listed, more = await self.accounts(workspace, limit=MAX_PAGE)
-        by_id = {account["id"]: account for account in listed}
+        listed = await self.accounts(workspace, limit=MAX_PAGE)
+        by_id = {account["id"]: account for account in listed.accounts}
         found = {account_id: by_id[uuid_text(account_id)] for account_id in ids if uuid_text(account_id) in by_id}
-        rest = [account_id for account_id in ids if account_id not in found and uuid_text(account_id) and more is not None]
+        # ViceVox account ids are UUIDs, and the lookup puts the id in the URL path: no other text goes there.
+        rest = [account_id for account_id in ids if account_id not in found and uuid_text(account_id) and listed.more]
         answers = await asyncio.gather(*(self._account(uuid_text(account_id)) for account_id in rest), return_exceptions=True)
         for answer in answers:
             if isinstance(answer, BaseException):

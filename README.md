@@ -65,10 +65,13 @@ left for later.
 The account check costs one request for a workspace of up to 200 accounts:
 the first page of the listing. Only in a larger workspace, the ids that are
 not on that page are read with `GET /v1/accounts/{id}`, all at the same time.
-A next page is any `next_cursor` the API gives, whatever its form. An id
-that is not a UUID is refused without a request. An absent account gets the
-same message in a workspace of any size, and a 404 from the lookup adds that
-the lookup answered 404. Workspace ids are compared as UUIDs, so their case
+A next page is any `next_cursor` the API gives, whatever its form. A cursor
+that is not text or is longer than 512 characters cannot be passed back: the
+`accounts` tool then returns its page with a note in place of `next_cursor`.
+ViceVox account ids are UUIDs, and the lookup puts the id in the URL path, so
+an id that is not a UUID is refused without a request. An absent account gets
+the same message in a workspace of any size, and a 404 from the lookup adds
+that the lookup answered 404. Workspace ids are compared as UUIDs, so their case
 does not matter.
 
 The host refuses a tool result above 64 KiB. All texts of one proposal

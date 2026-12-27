@@ -135,7 +135,7 @@ def test_a_lookup_404_at_send_is_named(upload):
     message = proposal_message(upload, {"variants": VARIANTS, "files": [CHART]})
     upload.accounts(ACCOUNTS[:1], listed=0)
     result = send(FakeRuns(messages=[message], files={CHART: PNG}), message["artifact"]["vicevox_proposal"]["id"])
-    assert result == {"error": "Not an account of this ViceVox workspace: linkedin @brand-co. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for linkedin @brand-co. Ask the agent to propose it again."}
+    assert result == {"error": "Not an account of this ViceVox workspace: linkedin @brand-co. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for it. Ask the agent to propose it again."}
     assert upload.json_of("POST", f"/v1/workspaces/{WS}/media") == []
 
 

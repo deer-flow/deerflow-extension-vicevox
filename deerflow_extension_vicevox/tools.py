@@ -90,19 +90,22 @@ def _account_view(account: dict) -> dict[str, Any]:
 async def list_accounts(payload, context) -> dict[str, Any]:
     cursor = payload.get("cursor") or None
     if cursor is not None and not (isinstance(cursor, str) and len(cursor) <= client.MAX_CURSOR_CHARS):
-        return _error("cursor must be the next_cursor of an earlier call")
+        return _error(f"cursor must be the next_cursor of an earlier call (text, at most {client.MAX_CURSOR_CHARS} characters)")
     key = client.api_key()
     if not key:
         return _missing_key()
     try:
         async with asyncio.timeout(client.DEADLINE_S), client.session(key) as vicevox:
             workspace = await vicevox.workspace(context.settings.get("workspace_id"))
-            accounts, more = await vicevox.accounts(workspace, limit=ACCOUNTS_PAGE, cursor=cursor)
+            page = await vicevox.accounts(workspace, limit=ACCOUNTS_PAGE, cursor=cursor)
     except client.ViceVoxError as exc:
         return _error(str(exc))
     except TimeoutError:
         return _error(TOO_SLOW)
-    return {"workspace_id": workspace, "accounts": [_account_view(account) for account in accounts], "next_cursor": more}
+    result = {"workspace_id": workspace, "accounts": [_account_view(account) for account in page.accounts], "next_cursor": page.cursor}
+    if page.more and page.cursor is None:
+        result["note"] = "ViceVox has more accounts, but its next_cursor cannot be passed back, so this tool cannot list them."
+    return result
 
 
 def _result(body: dict[str, Any], proposal: dict[str, Any] | None = None) -> PluginToolResult:
