@@ -70,14 +70,17 @@ class Membership:
     not_found: tuple[str, ...]  # GET /v1/accounts/{id} answered 404
 
     def problem(self, label: Callable[[str], str] = str) -> str | None:
-        """The same sentence for an absent account whatever the workspace size; a 404 adds a second one."""
-        absent = self.missing + self.not_found
-        if not absent:
+        """The same sentence for an absent account whatever the workspace size; a 404 adds a second one.
+
+        Each account is named once: when only some absent accounts answered 404, the first sentence names the
+        others and the second names the 404s.
+        """
+        named = self.missing or self.not_found
+        if not named:
             return None
-        text = f"Not an account of this ViceVox workspace: {', '.join(map(label, absent))}."
+        text = f"Not an account of this ViceVox workspace: {', '.join(map(label, named))}."
         if self.not_found:
-            # Name each account once: list the 404s only when they are not all of the absent ones.
-            which = ("it" if len(absent) == 1 else "all of them") if len(self.not_found) == len(absent) else ", ".join(map(label, self.not_found))
+            which = ", ".join(map(label, self.not_found)) if self.missing else "it" if len(self.not_found) == 1 else "all of them"
             text += f" ViceVox answered HTTP 404 to GET /v1/accounts/{{id}} for {which}."
         return text
 

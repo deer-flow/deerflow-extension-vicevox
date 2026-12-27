@@ -372,7 +372,8 @@ def test_post_status_needs_a_content_id(offline):
         (("a",), (), "Not an account of this ViceVox workspace: a."),
         ((), ("a",), "Not an account of this ViceVox workspace: a. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for it."),
         ((), ("a", "b"), "Not an account of this ViceVox workspace: a, b. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for all of them."),
-        (("a",), ("b",), "Not an account of this ViceVox workspace: a, b. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for b."),
+        (("a",), ("b",), "Not an account of this ViceVox workspace: a. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for b."),
+        (("a", "b"), ("c", "d"), "Not an account of this ViceVox workspace: a, b. ViceVox answered HTTP 404 to GET /v1/accounts/{id} for c, d."),
     ],
 )
 def test_each_absent_account_is_named_once(missing, not_found, expected):

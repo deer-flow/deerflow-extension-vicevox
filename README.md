@@ -67,7 +67,8 @@ the first page of the listing. Only in a larger workspace, the ids that are
 not on that page are read with `GET /v1/accounts/{id}`, all at the same time.
 A next page is any `next_cursor` the API gives, whatever its form. A cursor
 that is not text or is longer than 512 characters cannot be passed back: the
-`accounts` tool then returns its page with a note in place of `next_cursor`.
+`accounts` tool then returns its page with `next_cursor` null and a note that
+says so, and its description tells the model what the note means.
 ViceVox account ids are UUIDs, and the lookup puts the id in the URL path, so
 an id that is not a UUID is refused without a request. An absent account gets
 the same message in a workspace of any size, and a 404 from the lookup adds

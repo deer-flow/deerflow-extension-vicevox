@@ -20,7 +20,8 @@ from .proposals import ARTIFACT_KEY, HOST_RESULT_BYTES, MAX_BODY_CHARS, MAX_COMM
 ACCOUNTS_PAGE = 40
 ACCOUNTS_DESCRIPTION = (
     f"List the social accounts connected to the user's ViceVox workspace, {ACCOUNTS_PAGE} per call: id, platform, handle, "
-    "name and status. When next_cursor is set, call again with it for the next accounts. Use the ids in a ViceVox post "
+    "name and status. When next_cursor is set, call again with it for the next accounts. When next_cursor is null and a "
+    "note is set, ViceVox has more accounts that this tool cannot list. Use the ids in a ViceVox post "
     "proposal. Only accounts with status 'active' can post."
 )
 PROPOSE_DESCRIPTION = (
